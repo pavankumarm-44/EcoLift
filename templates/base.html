@@ -1,31 +1,5 @@
 <!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#064e3b">
-  <title>{% block title %}EcoLift — You book. We collect.{% endblock %}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}">
-  <script defer src="{{ url_for('static', filename='js/main.js') }}"></script>
-</head>
-<body>
-<header class="site-header">
-  <a class="brand" href="{{ url_for('index') }}"><span class="brand-mark">E</span><span>EcoLift<small>You book. We collect.</small></span></a>
-  <nav class="nav">
-    <a href="{{ url_for('index') }}#how">How it works</a><a href="{{ url_for('index') }}#services">Services</a>
-    {% if current_user %}
-      <a href="{{ url_for('dashboard') }}">Dashboard</a>
-      <form method="post" action="{{ url_for('logout') }}" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="nav-logout">Sign out</button></form>
-    {% else %}<a href="{{ url_for('login') }}">Sign in</a><a class="button button-small" href="{{ url_for('register') }}">Get started</a>{% endif %}
-  </nav>
-</header>
-<main>
-  {% with messages = get_flashed_messages(with_categories=true) %}
-    {% if messages %}<div class="flash-wrap">{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}
-  {% endwith %}
-  {% block content %}{% endblock %}
-</main>
-<footer class="footer"><div><a class="brand brand-footer" href="{{ url_for('index') }}"><span class="brand-mark">E</span><span>EcoLift<small>You book. We collect.</small></span></a><p>Thoughtful collection. Cleaner neighbourhoods.</p></div><div class="footer-note">A service prototype. Availability and prices shown are configured for this deployment.</div><div class="copyright">© {{ 2026 }} EcoLift</div></footer>
-</body></html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#064e3b"><title>{% block title %}EcoLift — You book. We collect.{% endblock %}</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="{{ url_for('static',filename='css/main.css') }}"><script defer src="{{ url_for('static',filename='js/main.js') }}"></script></head>
+<body><header class="site-header"><a class="brand" href="{{ url_for('index') }}"><span class="brand-mark">E</span><span>EcoLift<small>You book. We collect.</small></span></a><nav class="nav"><a href="{{ url_for('index') }}#how">How it works</a><a href="{{ url_for('index') }}#services">Services</a>{% if current_user %}<a href="{{ url_for('dashboard') }}">Dashboard</a>{% if current_user.role=='customer' %}<a href="{{ url_for('customer_profile') }}">Profile</a><a href="{{ url_for('customer_addresses') }}">Addresses</a>{% endif %}<form method="post" action="{{ url_for('logout') }}" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="nav-logout">Sign out</button></form>{% else %}<a href="{{ url_for('login') }}">Sign in</a><a class="button button-small" href="{{ url_for('register') }}">Get started</a>{% endif %}</nav></header>
+<main>{% with messages=get_flashed_messages(with_categories=true) %}{% if messages %}<div class="flash-wrap">{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}{% block content %}{% endblock %}</main>
+<footer class="footer"><div><a class="brand brand-footer" href="{{ url_for('index') }}"><span class="brand-mark">E</span><span>EcoLift<small>You book. We collect.</small></span></a><p>Thoughtful collection. Cleaner neighbourhoods.</p></div><div class="footer-note">A service prototype. Availability and prices shown are configured for this deployment.</div><div class="copyright">© 2026 EcoLift</div></footer></body></html>
