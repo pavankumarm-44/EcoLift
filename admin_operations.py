@@ -124,12 +124,20 @@ def register_operations(app, core):
                     if action=='request':
                         bid=checked_id('booking_id');b=db.execute('SELECT * FROM bookings WHERE id=%s FOR UPDATE',(bid,)).fetchone()
                         if not b or b['status'] not in {'cancelled','rejected','completed'}: raise ValueError('Choose a cancelled, rejected or completed booking.')
-                        v=amount(request.form.get('amount'),b['price_inr'],True);reason=required('reason',500)
+                        p=db.execute("SELECT * FROM booking_payments WHERE booking_id=%s FOR UPDATE",(bid,)).fetchone()
+                        if not p or p['state']!='paid': raise ValueError('Refund requires a verified payment.')
+                        v=amount(request.form.get('amount'),Decimal(p['amount_paise'])/100,True);reason=required('reason',500)
                         target=db.execute('INSERT INTO refund_requests(booking_id,amount,reason,created_by,updated_by) VALUES(%s,%s,%s,%s,%s) RETURNING id',(bid,v,reason,g.user['id'],g.user['id'])).fetchone()['id']
                     else:
-                        target=checked_id();r=db.execute('SELECT * FROM refund_requests WHERE id=%s FOR UPDATE',(target,)).fetchone()
-                        if not r: abort(404)
-                        state=refund_transition(r['status'],action);ref=required('external_reference',150) if action=='record' else None
+                        target=checked_id(); base=db.execute('SELECT booking_id FROM refund_requests WHERE id=%s',(target,)).fetchone()
+                        if not base: abort(404)
+                        db.execute('SELECT id FROM bookings WHERE id=%s FOR UPDATE',(base['booking_id'],))
+                        p=db.execute('SELECT * FROM booking_payments WHERE booking_id=%s FOR UPDATE',(base['booking_id'],)).fetchone()
+                        r=db.execute('SELECT * FROM refund_requests WHERE id=%s FOR UPDATE',(target,)).fetchone()
+                        if action=='record': raise ValueError('Use Finance to verify or process the refund.')
+                        if action=='approve' and (not p or p['state']!='paid' or r['amount']>Decimal(p['amount_paise'])/100): raise ValueError('Refund requires verified payment and matching amount.')
+                        if action=='reject' and r['status']=='approved' and p and p['channel']=='online': raise ValueError('Approved online refunds cannot be rejected here; reconcile with finance.')
+                        state=refund_transition(r['status'],action);ref=None
                         db.execute('UPDATE refund_requests SET status=%s,external_reference=%s,updated_by=%s,updated_at=now() WHERE id=%s',(state,ref,g.user['id'],target))
                 audit(db,tab+'.'+(action or 'save'),target)
             flash('Operation saved.','success')

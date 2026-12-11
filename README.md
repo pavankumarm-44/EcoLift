@@ -1,3 +1,7 @@
+# EcoLift v0.5.0 — Payments and financial management
+
+**Current release:** v0.5.0. See [PAYMENT_SETUP.md](PAYMENT_SETUP.md) for gateway configuration, deployment and acceptance tests. The v0.4 documentation below is retained for historical features; older version-specific deployment instructions and payment limitations are superseded by this release. Existing UI, logo and PWA are retained. Cash workflows are available without gateway credentials. Online payment is optional, after collection, and disabled until configured. Do not enable live mode before testing with a separate database and test credentials.
+
 # EcoLift v0.4.0 — Worker application experience
 
 **You book. We collect.** Flask / Jinja2 / vanilla HTML, CSS and JavaScript / Psycopg 3 / Neon PostgreSQL / Gunicorn / Render.

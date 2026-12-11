@@ -16,7 +16,7 @@ from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.4.0'
+VERSION='0.5.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -40,7 +40,7 @@ def fail(message,endpoint,**kwargs):
 @app.before_request
 def load_user():
     g.user=None
-    if request.endpoint in {'static','service_worker','manifest','offline','health','health_db'}: return
+    if request.endpoint in {'static','service_worker','manifest','offline','health','health_db','razorpay_webhook'}: return
     if session.get('user_id'):
         with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role,admin_role FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
         if not g.user: session.clear()
@@ -159,7 +159,7 @@ def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
 def health_db():
     try:
         with get_db() as db:
-            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='004_worker_experience'").fetchone(): raise RuntimeError('Migration pending')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='005_payments_finance'").fetchone(): raise RuntimeError('Migration pending')
         return jsonify(status='ok',database='connected',version=VERSION)
     except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
 @app.get('/manifest.webmanifest')
@@ -424,10 +424,12 @@ def leave_feedback(booking_id):
 @app.get('/bookings/<int:booking_id>/invoice.pdf')
 @roles_required('customer','admin')
 def invoice(booking_id):
-    with get_db() as db: b=booking_for(db,booking_id)
+    with get_db() as db:
+        b=booking_for(db,booking_id)
+        payment=db.execute('SELECT state,mode FROM booking_payments WHERE booking_id=%s',(booking_id,)).fetchone()
     if b['status']!='completed': abort(409,description='Invoice is available after collection completion.')
     out=io.BytesIO(); pdf=canvas.Canvas(out,pagesize=A4); pdf.setTitle(f'EcoLift service invoice {booking_id}'); pdf.setFont('Helvetica-Bold',23); pdf.setFillColorRGB(.02,.27,.13); pdf.drawString(45,790,'EcoLift | Service invoice'); pdf.setFont('Helvetica',11); pdf.setFillColorRGB(.12,.17,.14)
-    lines=[f'Invoice reference: EL-{booking_id:06d}',f'Pickup date: {b["pickup_date"]} / {b["slot"]}',f'Waste category: {b["waste_label"]}',f'Estimated weight: {b["weight_kg"]} kg',f'Service: {b["service_type"]}',f'Collection charge: INR {b["price_inr"]:.2f}','Payment status: not recorded (payment integration pending).','This is a service charge statement, not a GST tax invoice.']
+    lines=[f'Invoice reference: EL-{booking_id:06d}',f'Pickup date: {b["pickup_date"]} / {b["slot"]}',f'Waste category: {b["waste_label"]}',f'Estimated weight: {b["weight_kg"]} kg',f'Service: {b["service_type"]}',f'Collection charge: INR {b["price_inr"]:.2f}','Payment: '+(('verified ('+payment['mode']+')') if payment and payment['state']=='paid' else 'not verified'),'This is a service charge statement, not a GST tax invoice.']
     for i,line in enumerate(lines): pdf.drawString(45,747-i*26,line)
     pdf.showPage(); pdf.save(); out.seek(0); return send_file(out,mimetype='application/pdf',as_attachment=True,download_name=f'EcoLift-invoice-{booking_id}.pdf')
 @app.route('/support',methods=['GET','POST'])
@@ -537,6 +539,8 @@ from admin_operations import register_operations
 register_operations(app, globals())
 from worker_operations import register_worker_operations
 register_worker_operations(app, globals())
+from finance_operations import register_finance
+register_finance(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')

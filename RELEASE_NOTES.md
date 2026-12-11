@@ -1,3 +1,15 @@
+# EcoLift v0.5.0 — Phase 5 finance
+
+Baseline GitHub commit: 02d3d901bb923be3d1f7da5cde5441500e54f4f8 (v0.4.0); key and changed source hashes matched the previous full release ZIP.
+
+P01/P02: hosted Razorpay standard checkout (UPI when available); P03: authenticated server-side capture reconciliation and signed webhook; P04: worker/admin cash reporting, finance verification; P05: verified PDF receipts with test mode label; P06: approved normal online refunds with provider idempotency and verification, manual verified cash refunds; P07: booking payment events and transaction view; P08: owner/finance dashboard and CSV, test funds separate; P09: cash handover accounting.
+
+New: finance_operations.py, payment_gateway.py, payment_rules.py, migrations/005_payments_finance.sql, templates/payment.html, templates/finance.html, templates/worker_cash.html, tests/test_payment_rules.py, PAYMENT_SETUP.md. Updated: app.py, admin_operations.py, templates/admin.html, templates/admin_operations.html, templates/worker.html, templates/booking_detail.html, static/sw.js, .env.example, README.md, RELEASE_NOTES.md, migrations/README.md, tests/test_templates.py. No stylesheet, logo, landing, auth or customer dashboard redesign.
+
+Tests: 37 unit/template tests, Python compilation, JS syntax checks. No live Flask/PostgreSQL/Razorpay end-to-end tests; production activation requires merchant credentials, staging tests and explicit approval. Use test-mode transactions only on synthetic staging bookings. No bank settlement or statutory accounting. See PAYMENT_SETUP.md.
+
+---
+
 # EcoLift v0.4.0 — Phase 4 worker experience release candidate
 
 Baseline: GitHub `main` commit `7cf6e7c8d7d431cdb5a4ce9fc9990eaacdc5ebc5`. Core and changed v0.3 file hashes matched the previous full ZIP. No GitHub changes pushed. Full replacement source, no `.git` or real credentials.
