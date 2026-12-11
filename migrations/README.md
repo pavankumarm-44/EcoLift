@@ -21,3 +21,7 @@ Adds verification/session fields, account token hashes, rate-limit buckets, comm
 ## 007_logistics
 
 `007_logistics.sql` adds five tables (`logistics_zones`, `logistics_zone_pins`, `booking_locations`, `worker_live_locations`, `logistics_alerts`), optional zone foreign keys on users and vehicles, and a booking trigger that clears pickup coordinates on address change and revokes location sharing on reassignment or job closure. No historic locations are backfilled. All existing booking, payment, notification, pricing and identity data remains unchanged. Back up Neon and test this transactional migration on a staging branch. If reverting to v0.6, pause dispatch and revoke/delete current live-location rows first; old code cannot enforce or display the new zone/GPS rules. Leave migration markers and other additive tables in place. See LOGISTICS_SETUP.md for the scope, retention and acceptance checklist.
+
+## 008_sustainability_security
+
+Adds recycling partners, emissions factors, material movements, persistent login throttling, sanitized operational errors and privacy requests; adds a non-unique index for active duplicate-booking lookup. No historic pickup is marked recycled, no emissions factors are seeded, no customer or finance data is deleted. Existing v0.7 tables are included; 007 applies first if coming from v0.6. Startup health now requires 008. See SECURITY_SETUP.md for backup, restore, retention and acceptance instructions.

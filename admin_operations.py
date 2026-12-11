@@ -100,7 +100,7 @@ def register_operations(app, core):
                         if target==g.user['id'] and (not active or level!='owner'): raise ValueError('You cannot deactivate or demote your own owner account.')
                         if not active and tab=='workers' and db.execute("SELECT 1 FROM bookings WHERE worker_id=%s AND status IN ('assigned','in_progress')",(target,)).fetchone(): raise ValueError('Reassign active bookings first.')
                         if not active and tab=='customers' and db.execute("SELECT 1 FROM bookings WHERE customer_id=%s AND status IN ('requested','confirmed','assigned','in_progress')",(target,)).fetchone(): raise ValueError('Resolve active bookings before deactivating this customer.')
-                        db.execute('UPDATE users SET name=%s,phone=%s,is_active=%s,admin_role=%s WHERE id=%s',(name,phone or None,active,level,target))
+                        db.execute('UPDATE users SET name=%s,phone=%s,is_active=%s,admin_role=%s,session_version=session_version+CASE WHEN is_active IS DISTINCT FROM %s OR admin_role IS DISTINCT FROM %s THEN 1 ELSE 0 END WHERE id=%s',(name,phone or None,active,level,active,level,target))
                 elif tab=='areas':
                     target=required('pincode',6);label=required('label',100)
                     if not re.fullmatch(r'[0-9]{6}',target): raise ValueError('Enter a six-digit PIN code.')

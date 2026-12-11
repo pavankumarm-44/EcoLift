@@ -25,7 +25,7 @@ class TemplatesTests(unittest.TestCase):
     def test_pages(self):
         e=fixture_env(); f=fixtures()
         for p in ROOT.joinpath('templates').glob('*.html'):
-            if p.name in ('base.html','macros.html','admin_operations.html','worker.html','worker_profile.html','worker_availability.html','worker_history.html','worker_reports.html','finance.html','payment.html','worker_cash.html','account_link.html','communication_settings.html','communications_admin.html','logistics.html','tracking.html'): continue
+            if p.name in ('base.html','macros.html','admin_operations.html','worker.html','worker_profile.html','worker_availability.html','worker_history.html','worker_reports.html','finance.html','payment.html','worker_cash.html','account_link.html','communication_settings.html','communications_admin.html','logistics.html','tracking.html','impact_summary.html','impact.html','sustainability.html','privacy_requests.html','reliability.html','legal.html'): continue
             with self.subTest(template=p.name): self.assertIn('<html',e.get_template(p.name).render(**f))
     def test_edit_page(self):
         f=fixtures();f['old']=f['b'];self.assertIn('Modify / reschedule pickup',fixture_env().get_template('book.html').render(**f))

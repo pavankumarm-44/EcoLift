@@ -1,0 +1,8 @@
+/* Accessibility-only overrides; main v0.2.0 design stylesheet is unchanged. */
+.skip-link{position:fixed;top:8px;left:8px;z-index:1000;padding:12px 16px;border-radius:8px;background:#06462b;color:#fff;transform:translateY(-150%)}
+.skip-link:focus{transform:translateY(0);outline:3px solid #75b900;outline-offset:2px}
+#main:focus{outline:none} a:focus-visible,button:focus-visible{outline-offset:3px}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+@media(forced-colors:active){.brand-art{forced-color-adjust:none}.button{border:1px solid ButtonText}}
+/* Keep the new ledger tables horizontally scrollable on narrow devices. */
+.table-wrap{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain}

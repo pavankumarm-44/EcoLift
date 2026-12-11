@@ -10,3 +10,9 @@ instance/*
 !instance/.gitkeep
 *.sqlite*
 .DS_Store
+
+# Sensitive backups and test artifacts
+*.dump
+*.backup
+backups/
+.env.test

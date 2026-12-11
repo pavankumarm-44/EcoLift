@@ -106,3 +106,7 @@ Sign in with your existing admin account, open Dashboard, then **Operations & fl
 ## v0.4 verification
 
 27 unit/template test methods passed, Python and JavaScript syntax passed. The v0.3 stylesheet, public and customer page templates, logo and PWA manifest are unchanged. Flask/Psycopg and a PostgreSQL/Neon runtime are unavailable in the build environment; live migration, authentication, concurrent writes, Render, browser and actual mobile testing remain pending. Treat this as a release candidate.
+
+## v0.8.0 — final roadmap release
+
+Use the full replacement ZIP, preserve the existing `.git`, `.env` and private data, and back up Neon before deploying. This release includes v0.7 plus the additive `008_sustainability_security.sql` migration. See [SECURITY_SETUP.md](SECURITY_SETUP.md) for sustainability setup, administrative recovery, throttling, privacy/terms, backup/restore and production acceptance. Main stylesheet, logo and PWA manifest are unchanged; a separate accessibility stylesheet provides skip-link/reduced-motion/ledger-table fixes. New routes: Customer dashboard → My recycling impact; Admin → Sustainability & recycling; Owner → Security & reliability; footer → Privacy / Terms / Privacy requests. No new mandatory service credentials. This is a final planned feature release, not a fully validated production deployment.

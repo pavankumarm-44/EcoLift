@@ -14,3 +14,5 @@ Nine original phases must fit eight versions, including the existing v0.1. The c
 | v0.8 | Phase 8 sustainability + final Phase 9 security and quality | S01–S08, SEC-01–SEC-16 |
 
 Security (password hashing, ownership, CSRF, safe uploads, migrations, concurrency, privacy) is required from each release, not postponed. v0.8 targets all remaining security and sustainability features; completion is contingent on actual acceptance tests and required external services. Total original register: 98 IDs; C/B features overlap with v0.1 baseline and are counted once.
+
+v0.8 source release prepared. All eight releases are now represented in source, but production acceptance, external provider configuration, manual privacy operations and deployment verification remain open. See SECURITY_SETUP.md.

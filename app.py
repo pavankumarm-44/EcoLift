@@ -16,9 +16,10 @@ import communication_gateway as communication_gateway
 from admin_rules import PERMISSIONS, permits, amount, refund_transition, csv_bytes
 from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot_open, quote, schedule
 
-app=Flask(__name__)
+from security_operations import SafeFlask, authenticate
+app=SafeFlask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.7.0'
+VERSION='0.8.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -41,6 +42,7 @@ def fail(message,endpoint,**kwargs):
 
 @app.before_request
 def load_user():
+    g.request_id=secrets.token_hex(16)
     g.user=None
     if request.endpoint in {'static','service_worker','manifest','offline','health','health_db','razorpay_webhook'}: return
     if session.get('user_id'):
@@ -141,9 +143,9 @@ def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
 def health_db():
     try:
         with get_db() as db:
-            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='006_communications'").fetchone(): raise RuntimeError('Migration pending')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='008_sustainability_security'").fetchone(): raise RuntimeError('Migration pending')
         return jsonify(status='ok',database='connected',version=VERSION)
-    except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
+    except Exception: return jsonify(status='error',database='unavailable or migration pending',version=VERSION),503
 @app.get('/manifest.webmanifest')
 def manifest(): return send_from_directory(app.static_folder,'manifest.webmanifest',mimetype='application/manifest+json')
 @app.get('/sw.js')
@@ -174,11 +176,12 @@ def register():
 def login():
     if g.user: return redirect(url_for('dashboard'))
     if request.method=='POST':
-        with get_db() as db: user=db.execute('SELECT * FROM users WHERE email=%s',(request.form.get('email','').strip().lower()[:254],)).fetchone()
+        email=request.form.get('email','').strip().lower()[:255]
         password=request.form.get('password','')
-        if user and user['is_active'] and len(password)<=128 and check_password_hash(user['password_hash'],password):
+        with get_db() as db: user=authenticate(db,email,password,app.secret_key,str(request.remote_addr or 'unknown'))
+        if user:
             session.clear(); session['user_id']=user['id']; session['session_version']=user['session_version']; session.permanent=True; return redirect(url_for('dashboard'))
-        flash('Email or password is incorrect.','error')
+        flash('Sign-in unsuccessful. Check your details or try again in 15 minutes.','error')
     return render_template('auth.html',mode='login')
 @app.post('/logout')
 @login_required
@@ -300,6 +303,11 @@ def availability():
             if row['status'] in EDITABLE: exclude=candidate
         return jsonify(slots=[dict(slot=s,remaining=max(0,capacity_for(db,day,s)-count_slot(db,day,s,exclude)) if slot_open(day,s) else 0) for s in SLOTS])
 
+def reject_duplicate_pickup(db,customer_id,address_id,day,slot,material,exclude=0):
+    # All booking creates/edits call this under the existing operations advisory lock.
+    if db.execute("SELECT id FROM bookings WHERE customer_id=%s AND address_id=%s AND pickup_date=%s AND slot=%s AND waste_type=%s AND status IN ('requested','confirmed','assigned','in_progress') AND id<>%s LIMIT 1",(customer_id,address_id,day,slot,material,exclude)).fetchone():
+        raise ValueError('You already have an active pickup for this material, address and slot. Modify your existing booking instead.')
+
 def booking_input(db,old=None):
     addr=db.execute('SELECT * FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active',(int(request.form.get('address_id','0')),g.user['id'])).fetchone()
     cat=db.execute('SELECT * FROM waste_categories WHERE code=%s AND is_active',(request.form.get('waste_type',''),)).fetchone()
@@ -335,6 +343,7 @@ def book():
             addr,cat,service,unit,q,day,slot,address,notes=booking_input(db)
             days=schedule(day,pattern,count)
             for d in days:
+                reject_duplicate_pickup(db,g.user['id'],addr['id'],d,slot,cat['code'])
                 if not slot_open(d,slot) or count_slot(db,d,slot)>=capacity_for(db,d,slot): raise ValueError(f'{d}: selected time slot is unavailable. No bookings were created.')
             group=secrets.token_urlsafe(18) if len(days)>1 else None; first=None
             for i,d in enumerate(days):
@@ -380,6 +389,7 @@ def edit_booking(booking_id):
             lock_operations(db); b=booking_for(db,booking_id,True)
             if b['status'] not in EDITABLE: raise ValueError('This pickup can no longer be modified.')
             addr,cat,service,unit,q,day,slot,address,notes=booking_input(db,b)
+            reject_duplicate_pickup(db,g.user['id'],addr['id'],day,slot,cat['code'],booking_id)
             if count_slot(db,day,slot,booking_id)>=capacity_for(db,day,slot): raise ValueError('This slot is full.')
             if photos or request.form.get('remove_photos')=='on':
                 db.execute('DELETE FROM booking_photos WHERE booking_id=%s',(booking_id,))
@@ -542,8 +552,16 @@ from communication_operations import register_communications
 register_communications(app, globals())
 from logistics_operations import register_logistics
 register_logistics(app, globals())
+from sustainability_operations import register_sustainability
+register_sustainability(app, globals())
+from security_operations import register_security
+register_security(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')
-    init_db(); bootstrap_admin()
+    try:
+        init_db(); bootstrap_admin()
+    except Exception as exc:
+        # Do not expose connection strings, SQL statements, passwords or raw provider errors in startup logs.
+        raise RuntimeError(f'Database startup failed ({type(exc).__name__}); verify DATABASE_URL, permissions and migrations on a staging branch.') from None
 if __name__=='__main__': app.run()
