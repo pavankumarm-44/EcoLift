@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<section class="panel narrow empty"><span class="eyebrow">ECOLIFT · {{ code }}</span><h1>{{ 'Page unavailable' if code==404 else 'Something needs attention' }}</h1><p>{{ message }}</p><a class="button" href="{{ url_for('index') }}">Return home</a></section>{% endblock %}

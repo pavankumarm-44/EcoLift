@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% from 'macros.html' import csrf,address_fields with context %}{% block content %}<div class="section-heading"><a href="{{ url_for('customer_addresses') }}">← Addresses</a><h1>Edit address</h1></div><form class="panel form-panel" method="post">{{ csrf() }}{{ address_fields(address) }}<button class="button">Save changes</button></form>{% endblock %}
