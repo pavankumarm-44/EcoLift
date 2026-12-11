@@ -1,4 +1,4 @@
-const CACHE='ecolift-static-v0.2.1';
+const CACHE='ecolift-static-v0.2.0';
 const STATIC=['/offline','/static/css/main.css','/static/js/main.js','/static/icons/brand-logo.webp','/static/icons/app-192.png','/static/icons/app-512.png','/static/icons/apple-touch-icon.png','/static/icons/favicon.svg'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(c=>c.addAll(STATIC)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('ecolift-static-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));

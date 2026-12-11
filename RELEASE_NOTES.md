@@ -1,23 +1,3 @@
-# EcoLift v0.2.1 — Original-style UI refresh
-
-- Restore the v0.1 light forest-green landing page, CSS truck illustration, typography direction, pill buttons, dark service section and split authentication layout.
-- Restore light dashboard headings, numbered account links and desktop booking history table (stacked rows on narrow screens). Retain all v0.2 booking, support, notification and administration controls.
-- Add original app-install showcase and FAQ inspired by the service presentation of zerobin.in. No ZeroBin assets, affiliations, rewards, GPS or rapid-pickup claims are used.
-- Keep the original supplied EcoLift logo, SVG favicon and mobile icon assets byte-for-byte.
-- Use system font fallbacks if Manrope / DM Sans are not installed; no external font requests are made under the current CSP.
-- Bump app version, manifest colors and service-worker static cache version. No changes to booking logic, database.py, SQL migrations, dependencies or deployment commands.
-
-## Changed files
-`app.py` (version only), `templates/base.html`, `templates/index.html`, `templates/customer_dashboard.html`, `templates/auth.html`, `static/css/main.css`, `static/sw.js`, `static/manifest.webmanifest`, `README.md`, `RELEASE_NOTES.md`.
-
-## Verification
-13 existing unit/template tests passed; Python and JavaScript syntax checks passed. Headless Chromium isolated HTML fixtures: 55 page/viewport combinations at 320, 375, 768, 1024 and 1440 px, with no document horizontal overflow or uncaught JS errors. Mobile menu, install help and quote display exercised with mock data. Live browser navigation was blocked by the environment, so this was not an end-to-end Flask/Neon/Render test. No live mobile PWA installation or email verification.
-
-## Deployment
-Full replacement archive with files directly at ZIP root. Preserve .git, .env and private local files. Check `/health` reports 0.2.1; check `/health/db` returns connected; then exercise existing booking and admin/worker flows. Rollback: redeploy the previous working commit. No new schema changes. Do not mark v0.2 accepted until deployment and live testing pass. Next planned feature release remains v0.3.
-
----
-
 # EcoLift v0.2.0 release candidate
 
 Baseline commit: 428a58637a84a46c59b95e7526da0b73245069d0. This complete replacement package is prepared for user-managed GitHub upload. No repository changes were pushed by the assistant.
