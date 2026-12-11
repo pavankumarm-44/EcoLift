@@ -1,3 +1,9 @@
+# EcoLift v0.7.0 — Advanced logistics and automation
+
+**Current release: v0.7.0.** Based on verified GitHub commit `1fcb9cd5afaec7aa0e640387b33c5b171a86f3d2` (v0.6.0). Existing design, shared CSS, logo, and PWA preserved. New logistics features and setup: [LOGISTICS_SETUP.md](LOGISTICS_SETUP.md). [COMMUNICATION_SETUP.md](COMMUNICATION_SETUP.md) and [PAYMENT_SETUP.md](PAYMENT_SETUP.md) remain applicable. Historical instructions below are retained for reference; use the latest release instructions first. No new environment variables are required.
+
+---
+
 # EcoLift v0.6.0 — Notifications and communication
 
 **Current release: v0.6.0.** Based on GitHub commit `d848c9194275113628d154154aef012c78893ee1` (v0.5.0), with core files verified against the preceding full ZIP. Existing CSS, logo, landing page, booking screens and PWA manifest retained. See [COMMUNICATION_SETUP.md](COMMUNICATION_SETUP.md) for current configuration, deployment, acceptance checks and rollback. [PAYMENT_SETUP.md](PAYMENT_SETUP.md) remains applicable. The historical release documentation below is retained for existing features; older version and communication limitations are superseded.

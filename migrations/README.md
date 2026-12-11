@@ -17,3 +17,7 @@ Before upgrade: back up Neon or create a staging branch. Never manually reset th
 
 ## 006_communications
 Adds verification/session fields, account token hashes, rate-limit buckets, communication preferences, email outbox metadata and phone message queue. Existing data retained. Back up and test migration on a Neon branch first. See COMMUNICATION_SETUP.md for rollback and session security.
+
+## 007_logistics
+
+`007_logistics.sql` adds five tables (`logistics_zones`, `logistics_zone_pins`, `booking_locations`, `worker_live_locations`, `logistics_alerts`), optional zone foreign keys on users and vehicles, and a booking trigger that clears pickup coordinates on address change and revokes location sharing on reassignment or job closure. No historic locations are backfilled. All existing booking, payment, notification, pricing and identity data remains unchanged. Back up Neon and test this transactional migration on a staging branch. If reverting to v0.6, pause dispatch and revoke/delete current live-location rows first; old code cannot enforce or display the new zone/GPS rules. Leave migration markers and other additive tables in place. See LOGISTICS_SETUP.md for the scope, retention and acceptance checklist.

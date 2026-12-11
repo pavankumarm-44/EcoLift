@@ -18,7 +18,7 @@ from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.6.0'
+VERSION='0.7.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -60,7 +60,7 @@ def headers(response):
     response.headers.setdefault('X-Content-Type-Options','nosniff')
     response.headers.setdefault('X-Frame-Options','DENY')
     response.headers.setdefault('Referrer-Policy','no-referrer' if request.endpoint in {'verify_email','reset_password'} else 'same-origin')
-    response.headers.setdefault('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+    response.headers.setdefault('Permissions-Policy','camera=(), microphone=(), geolocation=(self)' if request.endpoint=='booking_tracking' and getattr(g,'user',None) and g.user['role']=='worker' else 'camera=(), microphone=(), geolocation=()')
     response.headers.setdefault('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
     if request.endpoint not in {'static','manifest','offline'}: response.headers['Cache-Control']='no-store'
     return response
@@ -540,6 +540,8 @@ from finance_operations import register_finance
 register_finance(app, globals())
 from communication_operations import register_communications
 register_communications(app, globals())
+from logistics_operations import register_logistics
+register_logistics(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')

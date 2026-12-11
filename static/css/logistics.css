@@ -1,0 +1,7 @@
+/* Scoped to the new logistics analytics screen; the shared design is unchanged. */
+.logistics-table{max-width:100%;overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin:1rem 0}
+.logistics-table table{border-collapse:collapse;width:100%;min-width:540px;text-align:left;font-size:.9rem}
+.logistics-table th,.logistics-table td{padding:.7rem .8rem;border-bottom:1px solid var(--line);vertical-align:middle}
+.logistics-table th{background:var(--surface);color:var(--forest)}
+.logistics-table tr:last-child td{border-bottom:0}
+.logistics-table progress{width:5.5rem;accent-color:var(--green);vertical-align:middle}
