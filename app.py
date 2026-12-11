@@ -16,7 +16,7 @@ from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.3.0'
+VERSION='0.4.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -159,7 +159,7 @@ def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
 def health_db():
     try:
         with get_db() as db:
-            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='003_admin_operations'").fetchone(): raise RuntimeError('Migration pending')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='004_worker_experience'").fetchone(): raise RuntimeError('Migration pending')
         return jsonify(status='ok',database='connected',version=VERSION)
     except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
 @app.get('/manifest.webmanifest')
@@ -392,6 +392,7 @@ def edit_booking(booking_id):
                 for photo in photos: db.execute('INSERT INTO booking_photos(booking_id,content) VALUES(%s,%s)',(booking_id,photo))
             db.execute("""UPDATE bookings SET address_id=%s,pincode=%s,address=%s,waste_type=%s,waste_label=%s,weight_kg=%s,pickup_date=%s,slot=%s,price_inr=%s,gate_access=%s,floor_number=%s,special_instructions=%s,service_type=%s,quantity_unit=%s,quantity_value=%s,rate_snapshot=%s,fee_snapshot=%s,minimum_snapshot=%s,review_required=%s,status='requested',worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s""",(addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],day,slot,q['total'],*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],service!='standard',booking_id))
             event(db,booking_id,b['status'],'requested','Customer modified/rescheduled; reconfirmation required'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} updated; awaiting reconfirmation.')
+            if b['worker_id']: notify(db,b['worker_id'],None,f'Pickup #{booking_id} was modified and is no longer assigned to you.')
         flash('Booking updated. EcoLift will reconfirm the pickup.','success')
     except ValueError as e: return fail(e,'edit_booking',booking_id=booking_id)
     return redirect(url_for('booking_detail',booking_id=booking_id))
@@ -404,6 +405,7 @@ def cancel_booking(booking_id):
             lock_operations(db); b=booking_for(db,booking_id,True)
             if b['status'] not in EDITABLE: raise ValueError('Cancellation is unavailable after collection starts.')
             db.execute("UPDATE bookings SET status='cancelled',cancel_reason=%s,worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s",(reason,booking_id)); event(db,booking_id,b['status'],'cancelled','Customer cancelled'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} cancelled.')
+            if b['worker_id']: notify(db,b['worker_id'],None,f'Pickup #{booking_id} was cancelled.')
     except ValueError as e: return fail(e,'booking_detail',booking_id=booking_id)
     return redirect(url_for('booking_detail',booking_id=booking_id))
 @app.post('/bookings/<int:booking_id>/feedback')
@@ -447,7 +449,12 @@ def support():
 @app.get('/notifications')
 @login_required
 def notifications():
-    with get_db() as db: rows=db.execute('SELECT * FROM notifications WHERE user_id=%s ORDER BY id DESC',(g.user['id'],)).fetchall()
+    with get_db() as db:
+        rows=db.execute('SELECT * FROM notifications WHERE user_id=%s ORDER BY id DESC',(g.user['id'],)).fetchall()
+        if g.user['role']=='worker':
+            assigned={r['id'] for r in db.execute('SELECT id FROM bookings WHERE worker_id=%s',(g.user['id'],)).fetchall()}
+            for row in rows:
+                if row['booking_id'] not in assigned: row['booking_id']=None
     return render_template('notifications.html',notifications=rows)
 @app.post('/notifications/read')
 @login_required
@@ -490,6 +497,7 @@ def update_booking(booking_id):
             if action in {'assign','reassign'}:
                 worker=int(request.form.get('worker_id') or 0)
                 if not db.execute("SELECT id FROM users WHERE id=%s AND role='worker' AND is_active",(worker,)).fetchone(): raise ValueError('Choose an active worker.')
+                if db.execute("SELECT 1 FROM worker_availability WHERE worker_id=%s AND work_date=%s AND NOT is_available",(worker,b['pickup_date'])).fetchone(): raise ValueError('Worker is unavailable on the pickup date.')
                 if db.execute("SELECT id FROM bookings WHERE worker_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s",(worker,b['pickup_date'],b['slot'],booking_id)).fetchone(): raise ValueError('Worker already has a job at this time.')
                 vehicle=int(request.form.get('vehicle_id') or 0) or None
                 if vehicle:
@@ -497,6 +505,8 @@ def update_booking(booking_id):
                     if not v or v['capacity_kg']<b['weight_kg']: raise ValueError('Choose an available vehicle with sufficient capacity.')
                     if db.execute("SELECT 1 FROM bookings WHERE vehicle_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s",(vehicle,b['pickup_date'],b['slot'],booking_id)).fetchone(): raise ValueError('Vehicle already has a job at this time.')
             db.execute('UPDATE bookings SET status=%s,worker_id=%s,vehicle_id=%s,cancel_reason=%s,updated_at=now() WHERE id=%s',(after,worker,vehicle,reason,booking_id)); event(db,booking_id,b['status'],after,'Admin '+action); audit(db,'booking.'+action,booking_id); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {after.replace("_"," ")}.')
+            if b['worker_id'] and b['worker_id']!=worker: notify(db,b['worker_id'],None,f'Pickup #{booking_id} is no longer assigned to you.')
+            if worker: notify(db,worker,booking_id,f'Pickup #{booking_id} assigned for {b["pickup_date"]}, {b["slot"]}. Review your worker dashboard.')
         flash('Booking updated.','success')
     except ValueError as e: return fail(e,'admin_dashboard')
     return redirect(url_for('admin_dashboard'))
@@ -513,21 +523,6 @@ def reply_ticket(ticket_id):
             audit(db,'support.reply',ticket_id); notify(db,t['customer_id'],t['booking_id'],f'Support ticket #{ticket_id} has a response. View it in the support centre.')
     except ValueError as e: return fail(e,'admin_dashboard')
     return redirect(url_for('admin_dashboard'))
-@app.get('/worker')
-@roles_required('worker')
-def worker_dashboard():
-    with get_db() as db: rows=db.execute('SELECT b.*,u.name AS customer_name FROM bookings b JOIN users u ON u.id=b.customer_id WHERE b.worker_id=%s ORDER BY b.pickup_date,b.slot',(g.user['id'],)).fetchall()
-    return render_template('worker.html',bookings=rows)
-@app.post('/worker/booking/<int:booking_id>')
-@roles_required('worker')
-def worker_update(booking_id):
-    status=request.form.get('status')
-    with get_db() as db:
-        lock_operations(db); b=booking_for(db,booking_id,True)
-        if {'assigned':'in_progress','in_progress':'completed'}.get(b['status'])!=status or status not in {'in_progress','completed'}: abort(400,description='Invalid status transition.')
-        db.execute('UPDATE bookings SET status=%s,updated_at=now() WHERE id=%s',(status,booking_id)); event(db,booking_id,b['status'],status,'Worker update'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {status.replace("_"," ")}.')
-    return redirect(url_for('worker_dashboard'))
-
 @app.errorhandler(400)
 @app.errorhandler(403)
 @app.errorhandler(404)
@@ -540,6 +535,8 @@ def error_page(error):
 
 from admin_operations import register_operations
 register_operations(app, globals())
+from worker_operations import register_worker_operations
+register_worker_operations(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')
