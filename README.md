@@ -1,17 +1,17 @@
-# EcoLift v0.2.0 — Complete customer and booking scope + installable web app
+# EcoLift v0.2.1 — Original-style UI refresh
 
 **You book. We collect.** Flask / Jinja2 / vanilla HTML, CSS and JavaScript / Psycopg 3 / Neon PostgreSQL / Gunicorn / Render.
 
-Source baseline verified via GitHub: `pavankumarm-44/EcoLift`, `main`, commit `428a58637a84a46c59b95e7526da0b73245069d0` (v0.1.0). Direct Git clone was unavailable in the build environment; this is a compatible full-source reconstruction based on the retrieved files and schema, not an exact Git diff or a tested production release.
+Source baseline: GitHub `pavankumarm-44/EcoLift`, `main`, commit `e3b565c87ac7000021dfa59275cebe1acb21db20` (v0.2.0). The prior clean-root package was used; app.py, database.py, main.css and base.html blob hashes were matched to that commit before editing. Visual reference: v0.1.0 commit `428a58637a84a46c59b95e7526da0b73245069d0`. No database schema changes or booking logic changes in this update.
 
-## Deploy using GitHub and Render (browser only)
+## Deploy using Git and Render
 
 1. Back up the Neon database before deployment. Prefer a Neon branch/staging database for the first test. Do not reset or delete existing data.
-2. Extract this ZIP. Upload **all** files and folders inside the extracted root to the root of your existing EcoLift repository. Include hidden `.python-version`, `.gitignore` and `.env.example`; do not upload real secrets or `.env` files. Preserve folder paths. Commit as `Release v0.2.0 - customer booking and PWA`.
+2. Extract this ZIP into a separate temporary directory. In your existing Git working copy, preserve `.git`, local `.env` and any private local data. Remove old tracked project files (including any nested duplicate source folders), then copy the entire extracted root contents into the Git root. Check that `app.py`, `database.py`, `booking_rules.py`, `templates/`, `static/`, `migrations/` and `tests/` are directly under that root. Run `git add -A`, review `git status`, commit as `Release v0.2.1 - Restore original UI`, and push to main. Never upload real secrets.
 3. On Render, verify your web service tracks `main`, uses `pip install -r requirements.txt` as build command and `gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 60 app:app` as start command. Existing services may require updating settings manually; `render.yaml` is the intended configuration.
 4. Keep the existing `DATABASE_URL`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `SERVICE_PINCODES` and `BOOKING_CAPACITY_PER_SLOT`. Ensure `SECRET_KEY` is a persistent high-entropy secret at least 32 characters; generate a new one if the old value is weak. Changing it invalidates current login sessions. Keep `SESSION_COOKIE_SECURE=true` on Render. No secret values should be committed.
 5. Deploy. Startup automatically runs numbered additive migrations in a single transaction under a PostgreSQL advisory lock. Startup fails if migration fails instead of serving an incompatible schema.
-6. Visit `/health` (version `0.2.0`) and `/health/db` (connected, migration applied). Test the acceptance checklist below before moving to v0.3.
+6. Visit `/health` (version `0.2.1`) and `/health/db` (connected, migration applied). Test the acceptance checklist below before moving to v0.3.
 
 ## Optional settings
 
