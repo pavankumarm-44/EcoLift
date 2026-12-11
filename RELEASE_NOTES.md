@@ -1,40 +1,37 @@
-# EcoLift v0.2.0 release candidate
+# EcoLift v0.3.0 — Phase 3 release candidate
 
-Baseline commit: 428a58637a84a46c59b95e7526da0b73245069d0. This complete replacement package is prepared for user-managed GitHub upload. No repository changes were pushed by the assistant.
+Baseline: GitHub `main` commit `8de9b706f44d13c8864587382298f9055cc08439`. Core files and v0.2.0 UI hashes matched the local package. Full source replacement; no `.git` or secrets included. No commits pushed.
 
-## Feature coverage — Phase 1 + 2
-
-| IDs | Implementation |
+| Feature | Implementation |
 |---|---|
-| C01 | Edit profile |
-| C02, C03 | Multiple address CRUD, default, serviceability and soft delete |
-| C04 | Date picker, availability API, server slot capacity + IST cutoff |
-| C05, C06, B10 | Reschedule, cancel and modify before collection; release old assignment |
-| C07 | Stored events + timeline polling every 20 seconds while page visible |
-| C08 | Booking details, price snapshot, collection instructions, photos and series |
-| C09 | Download service invoice PDF for completed pickups; not tax invoice or proof of payment |
-| C10 | Completed-pickup feedback (1–5 stars) |
-| C11 | Customer tickets + admin replies |
-| C12 | In-app booking notifications + persistent SMTP outbox; real delivery requires configuration |
-| B01 | Dry Waste groups paper, plastic, cardboard; historic records preserved |
-| B02 | kg/bags/litres estimates with configurable conversion |
-| B03 | Up to 3 photos, 4 MB each; normalized JPEG in PostgreSQL; permission-checked serving |
-| B04 | Gate/floor/special instructions |
-| B05, B06 | Server-calculated category/quantity/service charge + configurable minimum |
-| B07 | Special handling and eligibility review before confirmation |
-| B08 | Daily/weekly/monthly series, 2–12 occurrences, all-or-nothing capacity reservation |
-| B09 | Bulk request up to estimated 1000 kg, subject to eligibility review |
-
-PWA install flow, manifest, service worker, mobile/desktop responsive CSS, supplied logo and favicon. In-app notification centre does not include SMS, WhatsApp, push notifications or actual payment integration; these belong to future phases.
-
-## Files to replace
-
-`.env.example`, `.gitignore`, `.python-version`, `README.md`, `RELEASE_NOTES.md`, `app.py`, `database.py`, `requirements.txt`, `render.yaml`, `migrations/README.md`, all existing `templates/*.html`, `static/css/main.css`, `static/js/main.js`. Preserve `instance/.gitkeep`.
+| A01 | Operations dashboard with booking, worker, fleet and refund metrics |
+| A02 | Date/status/customer/PIN filtered booking queue and existing detail links |
+| A03 | Manual dispatch and reassignment of workers and optional vehicles; conflict checks |
+| A04 | Vehicle registration, capacity, availability and maintenance states |
+| A05 | Worker creation, profile editing and activation/deactivation |
+| A06 | Persistent service PIN configuration enforced during booking and address changes |
+| A07 | Date/time slot capacity overrides and closure; existing reservation protection |
+| A08 | Category rates and minimum/special/bulk fee overrides; server-authoritative pricing |
+| A09 | Cancel/reject actions with reasons and filtered cancellation history |
+| A10 | Manual refund request, approval, rejection and external reference recording (no money moved) |
+| A11 | Owner, operations, finance, support and read-only viewer roles; server-side write authorization |
+| A12 | Persistent audit of administrative changes and email dispatch attempts |
+| A13 | Date-filtered booking totals and CSV export (booking value, not realized revenue) |
+| A14 | Customer account search, contact editing and controlled activation/deactivation |
 
 ## New files
 
-`booking_rules.py`, `ROADMAP.md`, `migrations/001_baseline.sql`, `migrations/002_customer_booking.sql`, `templates/macros.html`, `templates/booking_detail.html`, `templates/support.html`, `templates/notifications.html`, `static/manifest.webmanifest`, `static/sw.js`, `static/offline.html`, `static/icons/brand-logo.webp`, `static/icons/favicon.svg`, `static/icons/app-192.png`, `static/icons/app-512.png`, `static/icons/apple-touch-icon.png`, `tests/test_booking_rules.py`, `tests/test_templates.py`.
+- `admin_operations.py`, `admin_rules.py`
+- `migrations/003_admin_operations.sql`
+- `templates/admin_operations.html`
+- `tests/test_admin_rules.py`
 
-## Validation
+## Changed files
 
-13 unit and template tests passed; Python/Jinja/JS syntax checks passed. Browser navigation restricted by environment; no live database, Flask route, SMTP or installation verification. This is a release candidate, not a verified production deployment. See README acceptance checklist.
+- `app.py`, `booking_rules.py`: version, operation settings, permission enforcement, dispatch, audit, migration readiness.
+- `templates/admin.html`: operations entry point and permission-aware action controls.
+- `static/sw.js`: cache version only.
+- `tests/test_templates.py`: updated fixtures.
+- `README.md`, `RELEASE_NOTES.md`, `migrations/README.md`: updated release guidance.
+
+All existing customer/public/worker UI, CSS, logo and manifest unchanged. All v0.2 files retained. New admin pages reuse existing styles. No new dependencies or secret variables. 20 unit/template methods passed; no live Flask/PostgreSQL/browser deployment test. See README for manual acceptance checklist and limitations.

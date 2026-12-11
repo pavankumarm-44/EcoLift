@@ -11,11 +11,12 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from database import get_db, init_db, bootstrap_admin
+from admin_rules import PERMISSIONS, permits, amount, refund_transition, csv_bytes
 from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot_open, quote, schedule
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.2.0'
+VERSION='0.3.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -41,7 +42,7 @@ def load_user():
     g.user=None
     if request.endpoint in {'static','service_worker','manifest','offline','health','health_db'}: return
     if session.get('user_id'):
-        with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
+        with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role,admin_role FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
         if not g.user: session.clear()
     if 'csrf_token' not in session: session['csrf_token']=secrets.token_urlsafe(32)
     if request.method=='POST':
@@ -82,6 +83,24 @@ def roles_required(*roles):
     return decorator
 
 def lock_operations(db): db.execute('SELECT pg_advisory_xact_lock(72940002)')
+
+def admin_permission(permission):
+    if not g.user or g.user['role']!='admin' or not permits(g.user['admin_role'],permission): abort(403)
+
+def audit(db,action,target):
+    db.execute('INSERT INTO admin_audit(actor_id,action,target) VALUES(%s,%s,%s)',(g.user['id'],action,str(target)[:100]))
+
+def serviceable(db,pin):
+    row=db.execute('SELECT is_active FROM service_areas WHERE pincode=%s',(pin,)).fetchone()
+    return row['is_active'] if row else pin in PINS
+
+def capacity_for(db,day,slot):
+    row=db.execute('SELECT capacity FROM slot_overrides WHERE pickup_date=%s AND slot=%s',(day,slot)).fetchone()
+    return row['capacity'] if row else CAPACITY
+
+def pricing_config(db):
+    rows={r['key']:r['value'] for r in db.execute('SELECT key,value FROM operations_settings').fetchall()}
+    return {**SERVICES,'special':rows.get('special_fee',SERVICES['special']),'bulk':rows.get('bulk_fee',SERVICES['bulk'])},rows.get('minimum',MINIMUM)
 
 def addresses(db,uid): return db.execute('SELECT * FROM customer_addresses WHERE customer_id=%s AND is_active=true ORDER BY is_default DESC,created_at DESC',(uid,)).fetchall()
 def categories(db): return db.execute('SELECT * FROM waste_categories WHERE is_active=true ORDER BY sort_order').fetchall()
@@ -128,6 +147,8 @@ def send_emails_command(): print(f'Sent {send_pending(100)} queued emails')
 @app.post('/admin/email/send')
 @roles_required('admin')
 def send_emails():
+    admin_permission("support")
+    with get_db() as db: audit(db,'email.send','outbox')
     if not os.getenv('SMTP_HOST') or not os.getenv('SMTP_FROM'): flash('SMTP is not configured; emails remain queued.','info')
     else: flash(f'{send_pending()} queued email(s) sent.','success')
     return redirect(url_for('admin_dashboard'))
@@ -138,7 +159,7 @@ def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
 def health_db():
     try:
         with get_db() as db:
-            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='002_customer_booking'").fetchone(): raise RuntimeError('Migration pending')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='003_admin_operations'").fetchone(): raise RuntimeError('Migration pending')
         return jsonify(status='ok',database='connected',version=VERSION)
     except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
 @app.get('/manifest.webmanifest')
@@ -202,8 +223,10 @@ def customer_profile():
 
 def address_values():
     fields=[text('label',40,'Home') or 'Home',text('recipient_name',100) or g.user['name'],text('phone',25) or g.user['phone'],text('address_line1',180),text('address_line2',180),text('landmark',180),text('city',100),text('state',100,'Karnataka'),text('pincode',6)]
-    if len(fields[3])<4 or not fields[6] or not fields[7] or fields[8] not in PINS or (fields[2] and not re.fullmatch(r'[+0-9() -]{7,25}',fields[2])): raise ValueError('Enter a complete address, valid phone and serviceable PIN code.')
+    if len(fields[3])<4 or not fields[6] or not fields[7] or not re.fullmatch(r"[0-9]{6}",fields[8]) or (fields[2] and not re.fullmatch(r'[+0-9() -]{7,25}',fields[2])): raise ValueError('Enter a complete address, valid phone and serviceable PIN code.')
     if len(', '.join(x for x in fields[3:8] if x))>500: raise ValueError('Full address must be at most 500 characters.')
+    with get_db() as db:
+        if not serviceable(db,fields[8]): raise ValueError('This PIN code is outside our service area.')
     return fields
 @app.route('/account/addresses',methods=['GET','POST'])
 @roles_required('customer')
@@ -282,15 +305,15 @@ def availability():
             except ValueError: return jsonify(error='Invalid booking'),400
             row=booking_for(db,candidate)
             if row['status'] in EDITABLE: exclude=candidate
-        return jsonify(slots=[dict(slot=s,remaining=max(0,CAPACITY-count_slot(db,day,s,exclude)) if slot_open(day,s) else 0) for s in SLOTS])
+        return jsonify(slots=[dict(slot=s,remaining=max(0,capacity_for(db,day,s)-count_slot(db,day,s,exclude)) if slot_open(day,s) else 0) for s in SLOTS])
 
 def booking_input(db,old=None):
     addr=db.execute('SELECT * FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active',(int(request.form.get('address_id','0')),g.user['id'])).fetchone()
     cat=db.execute('SELECT * FROM waste_categories WHERE code=%s AND is_active',(request.form.get('waste_type',''),)).fetchone()
-    if not addr or addr['pincode'] not in PINS or not cat: raise ValueError('Select a valid serviceable address and waste category.')
+    if not addr or not serviceable(db,addr['pincode']) or not cat: raise ValueError('Select a valid serviceable address and waste category.')
     service=request.form.get('service_type','standard'); unit=request.form.get('quantity_unit','kg'); value=request.form.get('quantity_value',request.form.get('weight',''))
     if cat['code'] in SPECIAL and service=='standard': raise ValueError('This category requires special or bulk service and staff review.')
-    q=quote(value,unit,service,cat['rate_per_kg']); day=date.fromisoformat(request.form.get('pickup_date','')); slot=request.form.get('slot','')
+    fees,minimum=pricing_config(db); q=quote(value,unit,service,cat['rate_per_kg'],fees,minimum); day=date.fromisoformat(request.form.get('pickup_date','')); slot=request.form.get('slot','')
     if not today()<=day<=today()+timedelta(days=30) or not slot_open(day,slot): raise ValueError('Select an upcoming time slot within 30 days.')
     address=', '.join(x for x in [addr['address_line1'],addr['address_line2'],addr['landmark'],addr['city'],addr['state']] if x)
     if len(address)>500: raise ValueError('Saved address exceeds 500 characters. Edit it first.')
@@ -299,9 +322,9 @@ def booking_input(db,old=None):
     return addr,cat,service,unit,q,day,slot,address,notes
 
 def booking_page(old=None):
-    with get_db() as db: addrs=addresses(db,g.user['id']); cats=categories(db)
+    with get_db() as db: addrs=addresses(db,g.user['id']); cats=categories(db); fees,minimum=pricing_config(db)
     if not addrs: return redirect(url_for('customer_addresses'))
-    return render_template('book.html',addresses=addrs,waste_types=cats,slots=SLOTS,min_date=today().isoformat(),max_date=(today()+timedelta(days=30)).isoformat(),idem=secrets.token_urlsafe(24),old=old,units=UNITS,services=SERVICES,minimum=MINIMUM)
+    return render_template('book.html',addresses=addrs,waste_types=cats,slots=SLOTS,min_date=today().isoformat(),max_date=(today()+timedelta(days=30)).isoformat(),idem=secrets.token_urlsafe(24),old=old,units=UNITS,services=fees,minimum=minimum)
 @app.route('/book',methods=['GET','POST'])
 @roles_required('customer')
 def book():
@@ -319,7 +342,7 @@ def book():
             addr,cat,service,unit,q,day,slot,address,notes=booking_input(db)
             days=schedule(day,pattern,count)
             for d in days:
-                if not slot_open(d,slot) or count_slot(db,d,slot)>=CAPACITY: raise ValueError(f'{d}: selected time slot is unavailable. No bookings were created.')
+                if not slot_open(d,slot) or count_slot(db,d,slot)>=capacity_for(db,d,slot): raise ValueError(f'{d}: selected time slot is unavailable. No bookings were created.')
             group=secrets.token_urlsafe(18) if len(days)>1 else None; first=None
             for i,d in enumerate(days):
                 key=idem if i==0 else f'{idem}:{i}'
@@ -363,11 +386,11 @@ def edit_booking(booking_id):
             lock_operations(db); b=booking_for(db,booking_id,True)
             if b['status'] not in EDITABLE: raise ValueError('This pickup can no longer be modified.')
             addr,cat,service,unit,q,day,slot,address,notes=booking_input(db,b)
-            if count_slot(db,day,slot,booking_id)>=CAPACITY: raise ValueError('This slot is full.')
+            if count_slot(db,day,slot,booking_id)>=capacity_for(db,day,slot): raise ValueError('This slot is full.')
             if photos or request.form.get('remove_photos')=='on':
                 db.execute('DELETE FROM booking_photos WHERE booking_id=%s',(booking_id,))
                 for photo in photos: db.execute('INSERT INTO booking_photos(booking_id,content) VALUES(%s,%s)',(booking_id,photo))
-            db.execute("""UPDATE bookings SET address_id=%s,pincode=%s,address=%s,waste_type=%s,waste_label=%s,weight_kg=%s,pickup_date=%s,slot=%s,price_inr=%s,gate_access=%s,floor_number=%s,special_instructions=%s,service_type=%s,quantity_unit=%s,quantity_value=%s,rate_snapshot=%s,fee_snapshot=%s,minimum_snapshot=%s,review_required=%s,status='requested',worker_id=NULL,updated_at=now() WHERE id=%s""",(addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],day,slot,q['total'],*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],service!='standard',booking_id))
+            db.execute("""UPDATE bookings SET address_id=%s,pincode=%s,address=%s,waste_type=%s,waste_label=%s,weight_kg=%s,pickup_date=%s,slot=%s,price_inr=%s,gate_access=%s,floor_number=%s,special_instructions=%s,service_type=%s,quantity_unit=%s,quantity_value=%s,rate_snapshot=%s,fee_snapshot=%s,minimum_snapshot=%s,review_required=%s,status='requested',worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s""",(addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],day,slot,q['total'],*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],service!='standard',booking_id))
             event(db,booking_id,b['status'],'requested','Customer modified/rescheduled; reconfirmation required'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} updated; awaiting reconfirmation.')
         flash('Booking updated. EcoLift will reconfirm the pickup.','success')
     except ValueError as e: return fail(e,'edit_booking',booking_id=booking_id)
@@ -380,7 +403,7 @@ def cancel_booking(booking_id):
         with get_db() as db:
             lock_operations(db); b=booking_for(db,booking_id,True)
             if b['status'] not in EDITABLE: raise ValueError('Cancellation is unavailable after collection starts.')
-            db.execute("UPDATE bookings SET status='cancelled',cancel_reason=%s,worker_id=NULL,updated_at=now() WHERE id=%s",(reason,booking_id)); event(db,booking_id,b['status'],'cancelled','Customer cancelled'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} cancelled.')
+            db.execute("UPDATE bookings SET status='cancelled',cancel_reason=%s,worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s",(reason,booking_id)); event(db,booking_id,b['status'],'cancelled','Customer cancelled'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} cancelled.')
     except ValueError as e: return fail(e,'booking_detail',booking_id=booking_id)
     return redirect(url_for('booking_detail',booking_id=booking_id))
 @app.post('/bookings/<int:booking_id>/feedback')
@@ -437,14 +460,16 @@ def mark_notifications():
 def admin_dashboard():
     with get_db() as db:
         rows=db.execute('SELECT b.*,u.name AS customer_name,w.name AS worker_name FROM bookings b JOIN users u ON u.id=b.customer_id LEFT JOIN users w ON w.id=b.worker_id ORDER BY b.created_at DESC LIMIT 150').fetchall(); workers=db.execute("SELECT id,name,email FROM users WHERE role='worker' AND is_active ORDER BY name").fetchall(); stats=db.execute("SELECT count(*) AS total,count(*) FILTER (WHERE status='requested') AS requested,count(*) FILTER (WHERE status='assigned') AS assigned,count(*) FILTER (WHERE status='completed') AS completed FROM bookings").fetchone(); tickets=db.execute('SELECT t.*,u.name FROM support_tickets t JOIN users u ON u.id=t.customer_id ORDER BY t.id DESC LIMIT 100').fetchall(); pending=db.execute("SELECT count(*) AS n FROM email_outbox WHERE status='pending'").fetchone()['n']; failed=db.execute("SELECT count(*) AS n FROM email_outbox WHERE status='failed'").fetchone()['n']
-    return render_template('admin.html',bookings=rows,workers=workers,stats=stats,tickets=tickets,pending=pending,failed=failed)
+    return render_template('admin.html',bookings=rows,workers=workers,stats=stats,tickets=tickets,pending=pending,failed=failed,rights=PERMISSIONS.get(g.user['admin_role'],set()))
 @app.post('/admin/worker')
 @roles_required('admin')
 def create_worker():
+    admin_permission("workers")
     try:
         name=text('name',100); email=text('email',254).lower(); password=request.form.get('password','')
         if len(name)<2 or not email_valid(email) or not 10<=len(password)<=128: raise ValueError('Enter a valid worker name, email and password (10–128 characters).')
-        with get_db() as db: db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'worker')",(name,email,generate_password_hash(password)))
+        with get_db() as db:
+            uid=db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'worker') RETURNING id",(name,email,generate_password_hash(password))).fetchone()['id']; audit(db,"worker.create",uid)
         flash('Worker account created.','success')
     except ValueError as e: return fail(e,'admin_dashboard')
     except psycopg.errors.UniqueViolation: return fail('Email already exists.','admin_dashboard')
@@ -452,32 +477,40 @@ def create_worker():
 @app.post('/admin/booking/<int:booking_id>')
 @roles_required('admin')
 def update_booking(booking_id):
-    action=request.form.get('action'); allowed={'confirm':('requested','confirmed'),'assign':('confirmed','assigned'),'reject':('requested','rejected'),'cancel':(None,'cancelled')}
+    admin_permission("dispatch")
+    action=request.form.get('action'); allowed={'confirm':('requested','confirmed'),'assign':('confirmed','assigned'),'reassign':('assigned','assigned'),'reject':('requested','rejected'),'cancel':(None,'cancelled')}
     if action not in allowed: abort(400)
     try:
         with get_db() as db:
             lock_operations(db); b=booking_for(db,booking_id,True); before,after=allowed[action]
             if b['status'] not in EDITABLE or (before and b['status']!=before): raise ValueError('Invalid booking status transition.')
             if b['review_required'] and action=='confirm' and request.form.get('review_approved')!='on': raise ValueError('Approve special/bulk material eligibility before confirmation.')
-            worker=None
-            if action=='assign':
+            worker=None; vehicle=None; reason=None
+            if action in {'cancel','reject'}: reason=text('reason',500) or 'Cancelled/rejected by operations'
+            if action in {'assign','reassign'}:
                 worker=int(request.form.get('worker_id') or 0)
                 if not db.execute("SELECT id FROM users WHERE id=%s AND role='worker' AND is_active",(worker,)).fetchone(): raise ValueError('Choose an active worker.')
                 if db.execute("SELECT id FROM bookings WHERE worker_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s",(worker,b['pickup_date'],b['slot'],booking_id)).fetchone(): raise ValueError('Worker already has a job at this time.')
-            db.execute('UPDATE bookings SET status=%s,worker_id=%s,updated_at=now() WHERE id=%s',(after,worker,booking_id)); event(db,booking_id,b['status'],after,'Admin '+action); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {after.replace("_"," ")}.')
+                vehicle=int(request.form.get('vehicle_id') or 0) or None
+                if vehicle:
+                    v=db.execute("SELECT * FROM fleet_vehicles WHERE id=%s AND status='available'",(vehicle,)).fetchone()
+                    if not v or v['capacity_kg']<b['weight_kg']: raise ValueError('Choose an available vehicle with sufficient capacity.')
+                    if db.execute("SELECT 1 FROM bookings WHERE vehicle_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s",(vehicle,b['pickup_date'],b['slot'],booking_id)).fetchone(): raise ValueError('Vehicle already has a job at this time.')
+            db.execute('UPDATE bookings SET status=%s,worker_id=%s,vehicle_id=%s,cancel_reason=%s,updated_at=now() WHERE id=%s',(after,worker,vehicle,reason,booking_id)); event(db,booking_id,b['status'],after,'Admin '+action); audit(db,'booking.'+action,booking_id); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {after.replace("_"," ")}.')
         flash('Booking updated.','success')
     except ValueError as e: return fail(e,'admin_dashboard')
     return redirect(url_for('admin_dashboard'))
 @app.post('/admin/support/<int:ticket_id>')
 @roles_required('admin')
 def reply_ticket(ticket_id):
+    admin_permission("support")
     try:
         reply=text('reply',2000); status=request.form.get('status')
         if not reply or status not in {'open','resolved'}: raise ValueError('Enter a reply and valid ticket status.')
         with get_db() as db:
             t=db.execute('UPDATE support_tickets SET reply=%s,status=%s,updated_at=now() WHERE id=%s RETURNING customer_id,booking_id',(reply,status,ticket_id)).fetchone()
             if not t: abort(404)
-            notify(db,t['customer_id'],t['booking_id'],f'Support ticket #{ticket_id} has a response. View it in the support centre.')
+            audit(db,'support.reply',ticket_id); notify(db,t['customer_id'],t['booking_id'],f'Support ticket #{ticket_id} has a response. View it in the support centre.')
     except ValueError as e: return fail(e,'admin_dashboard')
     return redirect(url_for('admin_dashboard'))
 @app.get('/worker')
@@ -504,6 +537,9 @@ def worker_update(booking_id):
 def error_page(error):
     code=error.code; message='Something went wrong. Please try again.' if code==500 else error.description
     return render_template('error.html',code=code,message=message),code
+
+from admin_operations import register_operations
+register_operations(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')

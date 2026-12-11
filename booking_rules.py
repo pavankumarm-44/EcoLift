@@ -17,16 +17,20 @@ def slot_open(day,slot,now=None):
     now=now or datetime.now(ZoneInfo('Asia/Kolkata'))
     return slot in SLOTS and (day>now.date() or (day==now.date() and now.strftime('%H:%M')<slot[:5]))
 
-def quote(value,unit,service,rate):
-    if unit not in UNITS or service not in SERVICES: raise ValueError('Choose a valid unit and service')
+def quote(value,unit,service,rate,services=None,minimum=None):
+    services=SERVICES if services is None else services
+    minimum=MINIMUM if minimum is None else minimum
+    if unit not in UNITS or service not in services: raise ValueError('Choose a valid unit and service')
     try: quantity=Decimal(str(value)); rate=Decimal(str(rate))
     except InvalidOperation: raise ValueError('Enter a valid quantity') from None
     if not quantity.is_finite() or not rate.is_finite() or rate<0 or quantity<=0 or quantity>10000: raise ValueError('Enter a positive quantity within the supported range')
     quantity=quantity.quantize(MONEY,rounding=ROUND_HALF_UP)
     kg=(quantity*UNITS[unit]).quantize(MONEY,rounding=ROUND_HALF_UP)
     if kg<=0 or kg>(1000 if service=='bulk' else 100): raise ValueError('Choose up to 100 kg, or bulk service up to 1000 kg')
-    fee=SERVICES[service]; subtotal=(kg*rate).quantize(MONEY,rounding=ROUND_HALF_UP)
-    return dict(quantity=quantity,kg=kg,rate=rate,fee=fee,minimum=MINIMUM,subtotal=subtotal,total=max(MINIMUM,subtotal+fee).quantize(MONEY,rounding=ROUND_HALF_UP))
+    fee=services[service]; subtotal=(kg*rate).quantize(MONEY,rounding=ROUND_HALF_UP)
+    total=max(minimum,subtotal+fee).quantize(MONEY,rounding=ROUND_HALF_UP)
+    if total>Decimal("99999999.99"): raise ValueError("Booking total exceeds the supported amount")
+    return dict(quantity=quantity,kg=kg,rate=rate,fee=fee,minimum=minimum,subtotal=subtotal,total=total)
 
 def schedule(first,pattern,count):
     if first<today() or first>today()+timedelta(days=30): raise ValueError('First pickup must be within 30 days')
