@@ -1,53 +1,52 @@
-# EcoLift v0.1.0 — Customer foundation and waste catalogue
+# EcoLift v0.2.0 — Complete customer and booking scope + installable web app
 
-**You book. We collect.** Responsive Flask application for scheduled doorstep waste collection.
+**You book. We collect.** Flask / Jinja2 / vanilla HTML, CSS and JavaScript / Psycopg 3 / Neon PostgreSQL / Gunicorn / Render.
 
-## v0.1 scope — all four feature sets
+Source baseline verified via GitHub: `pavankumarm-44/EcoLift`, `main`, commit `428a58637a84a46c59b95e7526da0b73245069d0` (v0.1.0). Direct Git clone was unavailable in the build environment; this is a compatible full-source reconstruction based on the retrieved files and schema, not an exact Git diff or a tested production release.
 
-- **FS1 / C01:** Customer profile editing (name, email, phone).
-- **FS2 / C02–C03:** Multiple saved addresses with label, recipient, phone, street, locality, landmark, city, state, PIN code, default selection, and soft deletion.
-- **FS3 / B01:** Detailed configurable waste catalogue seeded with plastic, paper, cardboard, metal, glass, e-waste, organic, dry mixed, wet mixed and bulky categories.
-- **FS4 / B04:** Gate/access, floor/apartment and special collection instructions saved with the booking and displayed to admin/assigned worker.
+## Deploy using GitHub and Render (browser only)
 
-## Stack
+1. Back up the Neon database before deployment. Prefer a Neon branch/staging database for the first test. Do not reset or delete existing data.
+2. Extract this ZIP. Upload **all** files and folders inside the extracted root to the root of your existing EcoLift repository. Include hidden `.python-version`, `.gitignore` and `.env.example`; do not upload real secrets or `.env` files. Preserve folder paths. Commit as `Release v0.2.0 - customer booking and PWA`.
+3. On Render, verify your web service tracks `main`, uses `pip install -r requirements.txt` as build command and `gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 2 --timeout 60 app:app` as start command. Existing services may require updating settings manually; `render.yaml` is the intended configuration.
+4. Keep the existing `DATABASE_URL`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `SERVICE_PINCODES` and `BOOKING_CAPACITY_PER_SLOT`. Ensure `SECRET_KEY` is a persistent high-entropy secret at least 32 characters; generate a new one if the old value is weak. Changing it invalidates current login sessions. Keep `SESSION_COOKIE_SECURE=true` on Render. No secret values should be committed.
+5. Deploy. Startup automatically runs numbered additive migrations in a single transaction under a PostgreSQL advisory lock. Startup fails if migration fails instead of serving an incompatible schema.
+6. Visit `/health` (version `0.2.0`) and `/health/db` (connected, migration applied). Test the acceptance checklist below before moving to v0.3.
 
-Flask + Jinja2 + vanilla JavaScript/CSS, Psycopg 3, Neon PostgreSQL, Gunicorn, Render.
+## Optional settings
 
-## Browser-only deployment
+Use Render environment variables, not GitHub secrets in source files. Defaults: minimum booking INR 99, special fee INR 50, bulk fee INR 100; estimated conversions 5 kg/bag and 0.2 kg/litre. These are prototype assumptions, not approved business tariffs or measured densities. Override via `MINIMUM_BOOKING_VALUE`, `SPECIAL_SERVICE_FEE`, `BULK_SERVICE_FEE`, `ESTIMATED_KG_PER_BAG`, `ESTIMATED_KG_PER_LITRE`. Existing catalogue rates are preserved; the Dry Waste group uses the existing dry_mixed rate. Verify rates and service PIN coverage before real customers use the application.
 
-1. Extract the ZIP. Its root contains `app.py`, `database.py`, `requirements.txt`, `render.yaml`, `.python-version`, `templates/` and `static/`.
-2. Upload the complete extracted folder contents to the root of `pavankumarm-44/EcoLift` on GitHub and commit to `main`.
-3. Keep the existing Render service connected to `main`; automatic deployment is enabled.
-4. Render build command: `pip install -r requirements.txt`.
-5. Render start command: `gunicorn --bind 0.0.0.0:$PORT app:app`.
-6. Keep your existing `DATABASE_URL`, `SECRET_KEY`, `SESSION_COOKIE_SECURE`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `SERVICE_NAME` and `BOOKING_CAPACITY_PER_SLOT` environment variables. Do not expose their values.
-7. Optional `SERVICE_PINCODES` is a comma-separated allowlist. The starter defaults are Bengaluru PIN codes; confirm and configure actual service coverage before real bookings.
+In-app alerts are stored immediately. Email uses a durable outbox with five delivery attempts. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` for a real mail service and confirm connectivity from your Render plan. `SMTP_AUTO_SEND=true` attempts one queued email after a successful notification-generating request; otherwise use the admin 'Send queued emails' button or run `flask --app app send-emails` periodically in a suitable worker/scheduler. Email delivery is not verified in this build; failed messages remain recorded for investigation. SMTP delivery may be delayed, and an interrupted SMTP/database transaction can result in a duplicate message.
 
-## Database upgrade and preservation
+## Install on mobile
 
-On startup, `database.py` runs additive, idempotent schema statements. It adds `users.phone`, creates `customer_addresses` and `waste_categories`, and adds nullable address/instruction columns to existing bookings. It does not drop existing tables or delete existing customers/bookings. Existing waste category rows and bookings remain intact. Seeded waste catalogue descriptions/handling notes are refreshed on startup, while configured rate values are preserved on conflict.
+- Android: visit your HTTPS Render URL in Chrome, tap **Install app** or browser menu > Install app / Add to Home screen.
+- iOS: open the HTTPS URL in Safari, tap Share > Add to Home Screen; enable Open as Web App if offered.
+- Desktop: use the install prompt/menu in a supporting browser.
+- Installation depends on browser support and HTTPS. This is a PWA, not a native APK/IPA or app-store release. The service worker caches only public assets and an offline notice. Bookings, logins, photos and customer data require an internet connection and are not cached offline.
 
-The `schema_migrations` table records this release marker. This starter migration runner is intentionally additive; later releases should move to explicit reviewed SQL migration files before destructive/complex schema changes.
+## What is included
 
-## Tests after deployment
+All C01–C12 and B01–B10 feature IDs are represented in the implementation; acceptance testing is still pending. See RELEASE_NOTES.md and ROADMAP.md. The header logo is an HTML element styled using CSS and a cropped WebP of the provided artwork to maintain visual fidelity. The SVG favicon embeds the cropped original truck icon as a PNG; it is not a hand-redrawn vector. App icons are PNG at 192 and 512 pixels plus Apple touch icon. The logo and icon use the supplied designs, with surrounding whitespace cropped.
 
-- `/health` should return `status: ok` and version `0.1.0`.
-- `/health/db` should return `status: ok` and `database: connected`.
-- Register/login as a test customer.
-- Open Profile, update name/email/phone, sign out/in and verify persistence.
-- Add Home and Office addresses using configured service PIN codes; set a default; remove a non-default address.
-- Create a booking using a saved address, choose a waste category, enter access/floor/special instructions, and submit.
-- Verify admin booking queue and assigned worker view show the collection instructions.
-- Verify existing admin and worker login/booking workflows still work.
+### Acceptance checklist (staging first)
 
-## Limitations
+- Sign in as existing customer/admin/worker. Existing bookings and addresses should remain intact. New registration, profile and address CRUD/default selection must work.
+- Confirm paper/plastic/cardboard appear as one Dry Waste choice; historic booking categories and prices remain unchanged.
+- Create standard pickups with kg, bags and litres. Check estimate against stored server price and minimum. Verify passed and full slots cannot be booked; attempt simultaneous bookings with a capacity of 1 and duplicate submission with the same token.
+- Create one pickup without a photo, with valid images, and with empty/corrupt/oversize files; invalid files should be rejected. Verify another customer cannot fetch booking details, photo URLs or invoices. Test admin and assigned worker access.
+- Modify/reschedule a pending/confirmed/assigned pickup: changes reset to requested and remove assignment. Cancel another pickup; capacity should be released. Verify in-progress/completed pickups cannot be changed.
+- Create daily, weekly and monthly schedules; check every date appears, series links work and one unavailable date rolls back the entire request. Test special/bulk approval; verify hazardous waste is excluded.
+- Confirm, assign a worker, start and complete a pickup. Confirm a worker cannot access another worker's jobs. Check timeline updates in two tabs, customer notifications, completed invoice and feedback.
+- Submit support ticket and reply as admin. Confirm customer's ticket and notification update. Configure SMTP and verify actual delivery to test inbox.
+- Check mobile 320px/375px, tablet 768px and desktop widths. Test navigation, keyboard access, photo selection, quote, and responsive layout. Install on Android/iOS and reopen from home screen. Test offline fallback and verify no private pages are cached.
+- Review health, Render logs, migration markers and database backups. Keep the prior Git commit available for rollback.
 
-- Address deletion is a soft delete; historical bookings retain their address snapshot.
-- The category rates are prototype configuration and not approved commercial tariffs. Admin pricing management is a later phase.
-- E-waste and other restricted/special materials require human eligibility review. No hazardous waste is accepted through this standard booking form.
-- No payments, image upload, notifications, maps, GPS or ETA are included in v0.1; they belong to later releases.
-- Render free services may sleep and have cold starts. This is not a guaranteed always-on production service.
+## Local development (optional)
 
-## Version
+Use Python 3.12, install `pip install -r requirements.txt`, configure a staging PostgreSQL DATABASE_URL and a persistent SECRET_KEY; set `SESSION_COOKIE_SECURE=false` only for local HTTP testing. Run `python app.py`. No npm or Node build step required. Run `python -m unittest discover -s tests -v`.
 
-`0.1.0` — Customer foundation and waste catalogue. This release does not claim completion of Phases 1 or 2; v0.2–v0.4 complete the remaining planned feature IDs.
+## Verification performed
+
+13 automated pricing, recurrence, slot-cutoff and template-render tests passed. All Python sources compiled and JS syntax checked. Templates compiled and representative fixtures rendered with Jinja2 StrictUndefined. Chromium navigation was blocked by environment policy, so visual/browser and PWA install tests could not be completed. Flask/Psycopg runtime packages and a connected Neon database were unavailable, so SQL execution, migrations, Flask routes, real email and end-to-end workflow have not been verified. Do not call this release production-ready until staging tests pass.

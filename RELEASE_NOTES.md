@@ -1,50 +1,40 @@
-# EcoLift v0.1.0 — Customer foundation and waste catalogue
+# EcoLift v0.2.0 release candidate
 
-## Four feature sets delivered in this package
+Baseline commit: 428a58637a84a46c59b95e7526da0b73245069d0. This complete replacement package is prepared for user-managed GitHub upload. No repository changes were pushed by the assistant.
 
-1. FS1 — C01 Customer profile management: edit customer name, email and phone.
-2. FS2 — C02/C03 Multiple addresses and address management: add, edit, soft-delete, set default, save label/recipient/phone/address lines/landmark/city/state/PIN and validate serviceability.
-3. FS3 — B01 Detailed waste categories: plastic, paper, cardboard, metal, glass, e-waste, organic, dry mixed, wet mixed and bulky categories with descriptions and handling notes.
-4. FS4 — B04 Collection instructions: gate/access, floor/apartment and special instructions saved on bookings and visible to admin and assigned worker.
+## Feature coverage — Phase 1 + 2
+
+| IDs | Implementation |
+|---|---|
+| C01 | Edit profile |
+| C02, C03 | Multiple address CRUD, default, serviceability and soft delete |
+| C04 | Date picker, availability API, server slot capacity + IST cutoff |
+| C05, C06, B10 | Reschedule, cancel and modify before collection; release old assignment |
+| C07 | Stored events + timeline polling every 20 seconds while page visible |
+| C08 | Booking details, price snapshot, collection instructions, photos and series |
+| C09 | Download service invoice PDF for completed pickups; not tax invoice or proof of payment |
+| C10 | Completed-pickup feedback (1–5 stars) |
+| C11 | Customer tickets + admin replies |
+| C12 | In-app booking notifications + persistent SMTP outbox; real delivery requires configuration |
+| B01 | Dry Waste groups paper, plastic, cardboard; historic records preserved |
+| B02 | kg/bags/litres estimates with configurable conversion |
+| B03 | Up to 3 photos, 4 MB each; normalized JPEG in PostgreSQL; permission-checked serving |
+| B04 | Gate/floor/special instructions |
+| B05, B06 | Server-calculated category/quantity/service charge + configurable minimum |
+| B07 | Special handling and eligibility review before confirmation |
+| B08 | Daily/weekly/monthly series, 2–12 occurrences, all-or-nothing capacity reservation |
+| B09 | Bulk request up to estimated 1000 kg, subject to eligibility review |
+
+PWA install flow, manifest, service worker, mobile/desktop responsive CSS, supplied logo and favicon. In-app notification centre does not include SMS, WhatsApp, push notifications or actual payment integration; these belong to future phases.
 
 ## Files to replace
 
-- `.env.example`
-- `.gitignore`
-- `README.md`
-- `app.py`
-- `database.py`
-- `render.yaml`
-- `requirements.txt`
-- `templates/admin.html`
-- `templates/auth.html`
-- `templates/base.html`
-- `templates/book.html`
-- `templates/customer_dashboard.html`
-- `templates/error.html`
-- `templates/index.html`
-- `templates/worker.html`
-- `static/css/main.css`
-- `static/js/main.js`
+`.env.example`, `.gitignore`, `.python-version`, `README.md`, `RELEASE_NOTES.md`, `app.py`, `database.py`, `requirements.txt`, `render.yaml`, `migrations/README.md`, all existing `templates/*.html`, `static/css/main.css`, `static/js/main.js`. Preserve `instance/.gitkeep`.
 
 ## New files
 
-- `.python-version`
-- `RELEASE_NOTES.md`
-- `migrations/README.md`
-- `templates/profile.html`
-- `templates/addresses.html`
-- `templates/address_edit.html`
+`booking_rules.py`, `ROADMAP.md`, `migrations/001_baseline.sql`, `migrations/002_customer_booking.sql`, `templates/macros.html`, `templates/booking_detail.html`, `templates/support.html`, `templates/notifications.html`, `static/manifest.webmanifest`, `static/sw.js`, `static/offline.html`, `static/icons/brand-logo.webp`, `static/icons/favicon.svg`, `static/icons/app-192.png`, `static/icons/app-512.png`, `static/icons/apple-touch-icon.png`, `tests/test_booking_rules.py`, `tests/test_templates.py`.
 
-## Preserved files/folders
+## Validation
 
-- `instance/.gitkeep`
-
-## Database impact
-
-Additive schema only. Existing users and booking data are retained. The app adds customer phone, saved addresses, a waste catalogue, and nullable booking address/instruction fields. Review the Neon database after deployment; do not delete or recreate it.
-
-## Validation performed for this package
-
-- Python source files parsed successfully with Python AST.
-- Full runtime, database integration, and browser tests were not run in this environment because Flask/Psycopg runtime packages and a connected Neon test database are not available here. The release must be validated on Render/Neon using the acceptance checklist before being marked complete.
+13 unit and template tests passed; Python/Jinja/JS syntax checks passed. Browser navigation restricted by environment; no live database, Flask route, SMTP or installation verification. This is a release candidate, not a verified production deployment. See README acceptance checklist.

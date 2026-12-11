@@ -1,485 +1,511 @@
-import os
-import re
-import secrets
+import os, re, secrets, io, ssl, smtplib
 from datetime import date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
+from email.message import EmailMessage
 from functools import wraps
-
+from pathlib import Path
 import psycopg
-from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, session, url_for, send_file, send_from_directory
 from werkzeug.security import check_password_hash, generate_password_hash
-
+from PIL import Image, ImageOps, UnidentifiedImageError
+from reportlab.pdfgen import canvas
+from reportlab.lib.pagesizes import A4
 from database import get_db, init_db, bootstrap_admin
+from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot_open, quote, schedule
 
-app = Flask(__name__)
-app.config.update(
-    SECRET_KEY=os.environ.get("SECRET_KEY", "dev-only-change-this-secret"),
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "true").lower() == "true",
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
-)
-SLOTS = ("08:00–10:00", "10:00–12:00", "12:00–14:00", "14:00–16:00", "16:00–18:00")
-CAPACITY = max(1, int(os.environ.get("BOOKING_CAPACITY_PER_SLOT", "12")))
-SERVICE_PINCODES = {p.strip() for p in os.environ.get("SERVICE_PINCODES", "560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103").split(",") if p.strip()}
+app=Flask(__name__)
+app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
+VERSION='0.2.0'
+PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
+EDITABLE={'requested','confirmed','assigned'}
+CLOSED={'completed','rejected','cancelled'}
+SPECIAL={'ewaste','bulky'}
+EMAIL_RE=r'[^@\s]+@[^@\s]+\.[^@\s]+'
+Image.MAX_IMAGE_PIXELS=20_000_000
 
+@app.template_filter('inr')
+def money(value): return f'₹{Decimal(value):,.2f}'
 
-def money_inr(value):
-    return "₹" + f"{Decimal(value):,.2f}"
+def text(name,limit,default=''):
+    val=request.form.get(name,default).strip()
+    if len(val)>limit: raise ValueError(f'{name.replace("_"," ").capitalize()} is too long')
+    return val
 
-app.jinja_env.filters["inr"] = money_inr
+def email_valid(email): return len(email)<=254 and re.fullmatch(EMAIL_RE,email)
 
-
-@app.before_request
-def load_user_and_csrf():
-    g.user = None
-    if session.get("user_id"):
-        with get_db() as conn:
-            g.user = conn.execute(
-                "SELECT id,name,email,phone,role FROM users WHERE id=%s AND is_active=true",
-                (session["user_id"],),
-            ).fetchone()
-        if g.user is None:
-            session.clear()
-    if "csrf_token" not in session:
-        session["csrf_token"] = secrets.token_urlsafe(32)
-
+def fail(message,endpoint,**kwargs):
+    flash(str(message),'error'); return redirect(url_for(endpoint,**kwargs))
 
 @app.before_request
-def csrf_protect():
-    if request.method == "POST":
-        sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
-        expected = session.get("csrf_token")
-        if not sent or not expected or not secrets.compare_digest(sent, expected):
-            abort(400, description="Security token expired. Refresh the page and try again.")
+def load_user():
+    g.user=None
+    if request.endpoint in {'static','service_worker','manifest','offline','health','health_db'}: return
+    if session.get('user_id'):
+        with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
+        if not g.user: session.clear()
+    if 'csrf_token' not in session: session['csrf_token']=secrets.token_urlsafe(32)
+    if request.method=='POST':
+        sent=request.form.get('csrf_token') or request.headers.get('X-CSRF-Token','')
+        if not secrets.compare_digest(sent,session['csrf_token']): abort(400,description='Refresh the page and try again (security token expired).')
 
+@app.after_request
+def headers(response):
+    if getattr(g,'email_queued',False) and response.status_code<400 and os.getenv('SMTP_AUTO_SEND','false').lower()=='true':
+        try: send_pending(1)
+        except Exception: app.logger.warning('Queued email delivery deferred')
+    response.headers.setdefault('X-Content-Type-Options','nosniff')
+    response.headers.setdefault('X-Frame-Options','DENY')
+    response.headers.setdefault('Referrer-Policy','same-origin')
+    response.headers.setdefault('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+    response.headers.setdefault('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+    if request.endpoint not in {'static','manifest','offline'}: response.headers['Cache-Control']='no-store'
+    return response
 
 @app.context_processor
-def inject_globals():
-    return {"csrf_token": session.get("csrf_token", ""), "current_user": getattr(g, "user", None)}
+def globals_for_templates(): return dict(current_user=getattr(g,'user',None),csrf_token=session.get('csrf_token',''),version=VERSION)
 
-
-def login_required(view):
-    @wraps(view)
-    def wrapped(*args, **kwargs):
-        if not g.user:
-            flash("Please sign in to continue.", "info")
-            return redirect(url_for("login", next=request.path))
-        return view(*args, **kwargs)
+def login_required(fn):
+    @wraps(fn)
+    def wrapped(*a,**kw):
+        if not g.user: return redirect(url_for('login'))
+        return fn(*a,**kw)
     return wrapped
 
-
 def roles_required(*roles):
-    def decorator(view):
-        @wraps(view)
+    def decorator(fn):
+        @wraps(fn)
         @login_required
-        def wrapped(*args, **kwargs):
-            if g.user["role"] not in roles:
-                abort(403)
-            return view(*args, **kwargs)
+        def wrapped(*a,**kw):
+            if g.user['role'] not in roles: abort(403)
+            return fn(*a,**kw)
         return wrapped
     return decorator
 
+def lock_operations(db): db.execute('SELECT pg_advisory_xact_lock(72940002)')
 
-def get_customer_addresses(customer_id, active_only=True):
-    query = "SELECT * FROM customer_addresses WHERE customer_id=%s"
-    if active_only:
-        query += " AND is_active=true"
-    query += " ORDER BY is_default DESC, created_at DESC"
-    with get_db() as conn:
-        return conn.execute(query, (customer_id,)).fetchall()
+def addresses(db,uid): return db.execute('SELECT * FROM customer_addresses WHERE customer_id=%s AND is_active=true ORDER BY is_default DESC,created_at DESC',(uid,)).fetchall()
+def categories(db): return db.execute('SELECT * FROM waste_categories WHERE is_active=true ORDER BY sort_order').fetchall()
+def booking_for(db,bid,lock=False):
+    row=db.execute('SELECT * FROM bookings WHERE id=%s'+(' FOR UPDATE' if lock else ''),(bid,)).fetchone()
+    if not row: abort(404)
+    if g.user['role']=='customer' and row['customer_id']!=g.user['id']: abort(404)
+    if g.user['role']=='worker' and row['worker_id']!=g.user['id']: abort(404)
+    return row
 
+def event(db,bid,old,new,note):
+    db.execute('INSERT INTO booking_events(booking_id,actor_id,old_status,new_status,note) VALUES(%s,%s,%s,%s,%s)',(bid,g.user['id'],old,new,note[:250]))
 
-@app.get("/")
-def index():
-    with get_db() as conn:
-        categories = conn.execute("SELECT * FROM waste_categories WHERE is_active=true ORDER BY sort_order").fetchall()
-    return render_template("index.html", waste_types=categories)
+def notify(db,uid,bid,message):
+    g.email_queued=True
+    db.execute('INSERT INTO notifications(user_id,booking_id,message) VALUES(%s,%s,%s)',(uid,bid,message))
+    user=db.execute('SELECT email FROM users WHERE id=%s AND is_active=true',(uid,)).fetchone()
+    if user: db.execute('INSERT INTO email_outbox(recipient,subject,body) VALUES(%s,%s,%s)',(user['email'],'EcoLift booking update',message+'\nSign in to EcoLift to view your booking.'))
 
+def send_pending(limit=10):
+    host=os.getenv('SMTP_HOST'); sender=os.getenv('SMTP_FROM')
+    if not host or not sender: return 0
+    sent=0
+    for _ in range(limit):
+        with get_db() as db:
+            row=db.execute("SELECT * FROM email_outbox WHERE status='pending' AND attempts<5 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").fetchone()
+            if not row: break
+            msg=EmailMessage(); msg['From']=sender; msg['To']=row['recipient']; msg['Subject']=row['subject']; msg['Message-ID']=f'<ecolift-{row["id"]}@{sender.split("@")[-1]}>'; msg.set_content(row['body'])
+            try:
+                port=int(os.getenv('SMTP_PORT','587'))
+                client=smtplib.SMTP_SSL(host,port,timeout=5,context=ssl.create_default_context()) if port==465 else smtplib.SMTP(host,port,timeout=5)
+                with client as smtp:
+                    if port!=465: smtp.starttls(context=ssl.create_default_context())
+                    if os.getenv('SMTP_USER'): smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD'])
+                    smtp.send_message(msg)
+                db.execute("UPDATE email_outbox SET status='sent',sent_at=now(),attempts=attempts+1 WHERE id=%s",(row['id'],)); sent+=1
+            except Exception:
+                db.execute("UPDATE email_outbox SET attempts=attempts+1,status=CASE WHEN attempts+1>=5 THEN 'failed' ELSE 'pending' END WHERE id=%s",(row['id'],)); app.logger.warning('Email delivery failed; outbox retained'); break
+    return sent
 
-@app.get("/health")
-def health():
-    return jsonify(status="ok", service=os.environ.get("SERVICE_NAME", "EcoLift"), version="0.1.0")
+@app.cli.command('send-emails')
+def send_emails_command(): print(f'Sent {send_pending(100)} queued emails')
 
+@app.post('/admin/email/send')
+@roles_required('admin')
+def send_emails():
+    if not os.getenv('SMTP_HOST') or not os.getenv('SMTP_FROM'): flash('SMTP is not configured; emails remain queued.','info')
+    else: flash(f'{send_pending()} queued email(s) sent.','success')
+    return redirect(url_for('admin_dashboard'))
 
-@app.get("/health/db")
+@app.get('/health')
+def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
+@app.get('/health/db')
 def health_db():
     try:
-        with get_db() as conn:
-            conn.execute("SELECT 1").fetchone()
-        return jsonify(status="ok", database="connected")
-    except Exception:
-        app.logger.exception("Database health check failed")
-        return jsonify(status="error", database="unavailable"), 503
+        with get_db() as db:
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='002_customer_booking'").fetchone(): raise RuntimeError('Migration pending')
+        return jsonify(status='ok',database='connected',version=VERSION)
+    except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
+@app.get('/manifest.webmanifest')
+def manifest(): return send_from_directory(app.static_folder,'manifest.webmanifest',mimetype='application/manifest+json')
+@app.get('/sw.js')
+def service_worker(): return send_from_directory(app.static_folder,'sw.js',mimetype='application/javascript')
+@app.get('/offline')
+def offline(): return send_from_directory(app.static_folder,'offline.html')
+@app.get('/')
+def index():
+    with get_db() as db: cats=categories(db)
+    return render_template('index.html',waste_types=cats)
 
-
-@app.route("/register", methods=["GET", "POST"])
+@app.route('/register',methods=['GET','POST'])
 def register():
-    if g.user:
-        return redirect(url_for("dashboard"))
-    if request.method == "POST":
-        name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip().lower()
-        password = request.form.get("password", "")
-        if len(name) < 2 or len(name) > 100 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(password) < 10:
-            flash("Enter a valid name and email. Password must be at least 10 characters.", "error")
-            return render_template("auth.html", mode="register")
+    if g.user: return redirect(url_for('dashboard'))
+    if request.method=='POST':
         try:
-            with get_db() as conn:
-                user = conn.execute(
-                    "INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'customer') RETURNING id",
-                    (name, email, generate_password_hash(password)),
-                ).fetchone()
-            session.clear()
-            session["user_id"] = user["id"]
-            session["csrf_token"] = secrets.token_urlsafe(32)
-            session.permanent = True
-            return redirect(url_for("dashboard"))
-        except psycopg.errors.UniqueViolation:
-            flash("An account with that email already exists.", "error")
-        except Exception:
-            app.logger.exception("Registration failed")
-            flash("We couldn't create your account. Please try again.", "error")
-    return render_template("auth.html", mode="register")
-
-
-@app.route("/login", methods=["GET", "POST"])
+            name=text('name',100); email=text('email',254).lower(); password=request.form.get('password','')
+            if len(name)<2 or not email_valid(email) or not 10<=len(password)<=128: raise ValueError('Enter a valid name, email and password (10–128 characters).')
+            with get_db() as db: user=db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'customer') RETURNING id",(name,email,generate_password_hash(password))).fetchone()
+            session.clear(); session['user_id']=user['id']; session.permanent=True
+            return redirect(url_for('dashboard'))
+        except ValueError as e: flash(str(e),'error')
+        except psycopg.errors.UniqueViolation: flash('An account with this email already exists.','error')
+    return render_template('auth.html',mode='register')
+@app.route('/login',methods=['GET','POST'])
 def login():
-    if g.user:
-        return redirect(url_for("dashboard"))
-    if request.method == "POST":
-        email = request.form.get("email", "").strip().lower()
-        password = request.form.get("password", "")
-        with get_db() as conn:
-            user = conn.execute("SELECT id,name,email,password_hash,role,is_active FROM users WHERE email=%s", (email,)).fetchone()
-        if user and user["is_active"] and check_password_hash(user["password_hash"], password):
-            session.clear()
-            session["user_id"] = user["id"]
-            session["csrf_token"] = secrets.token_urlsafe(32)
-            session.permanent = True
-            return redirect(url_for("dashboard"))
-        flash("Email or password is incorrect.", "error")
-    return render_template("auth.html", mode="login")
-
-
-@app.post("/logout")
+    if g.user: return redirect(url_for('dashboard'))
+    if request.method=='POST':
+        with get_db() as db: user=db.execute('SELECT * FROM users WHERE email=%s',(request.form.get('email','').strip().lower()[:254],)).fetchone()
+        password=request.form.get('password','')
+        if user and user['is_active'] and len(password)<=128 and check_password_hash(user['password_hash'],password):
+            session.clear(); session['user_id']=user['id']; session.permanent=True; return redirect(url_for('dashboard'))
+        flash('Email or password is incorrect.','error')
+    return render_template('auth.html',mode='login')
+@app.post('/logout')
 @login_required
-def logout():
-    session.clear()
-    flash("You have been signed out.", "success")
-    return redirect(url_for("index"))
-
-
-@app.get("/dashboard")
+def logout(): session.clear(); return redirect(url_for('index'))
+@app.get('/dashboard')
 @login_required
 def dashboard():
-    if g.user["role"] == "admin":
-        return redirect(url_for("admin_dashboard"))
-    if g.user["role"] == "worker":
-        return redirect(url_for("worker_dashboard"))
-    with get_db() as conn:
-        bookings = conn.execute("SELECT * FROM bookings WHERE customer_id=%s ORDER BY created_at DESC LIMIT 20", (g.user["id"],)).fetchall()
-        address_count = conn.execute("SELECT COUNT(*) AS n FROM customer_addresses WHERE customer_id=%s AND is_active=true", (g.user["id"],)).fetchone()["n"]
-    return render_template("customer_dashboard.html", bookings=bookings, address_count=address_count)
-
-
-@app.route("/account/profile", methods=["GET", "POST"])
-@roles_required("customer")
+    if g.user['role']!='customer': return redirect(url_for(g.user['role']+'_dashboard'))
+    with get_db() as db:
+        rows=db.execute('SELECT * FROM bookings WHERE customer_id=%s ORDER BY created_at DESC,id DESC',(g.user['id'],)).fetchall()
+        count=len(addresses(db,g.user['id'])); unread=db.execute('SELECT count(*) AS n FROM notifications WHERE user_id=%s AND NOT is_read',(g.user['id'],)).fetchone()['n']
+    return render_template('customer_dashboard.html',bookings=rows,address_count=count,unread=unread)
+@app.route('/account/profile',methods=['GET','POST'])
+@roles_required('customer')
 def customer_profile():
-    if request.method == "POST":
-        name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip().lower()
-        phone = request.form.get("phone", "").strip()
-        if len(name) < 2 or len(name) > 100 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-            flash("Enter a valid name and email address.", "error")
-            return redirect(url_for("customer_profile"))
-        if phone and not re.fullmatch(r"[+0-9() -]{7,25}", phone):
-            flash("Enter a valid phone number.", "error")
-            return redirect(url_for("customer_profile"))
+    if request.method=='POST':
         try:
-            with get_db() as conn:
-                conn.execute("UPDATE users SET name=%s,email=%s,phone=%s WHERE id=%s AND role='customer'", (name, email, phone or None, g.user["id"]))
-            flash("Your profile has been updated.", "success")
-        except psycopg.errors.UniqueViolation:
-            flash("That email address is already associated with an account.", "error")
-        return redirect(url_for("customer_profile"))
-    return render_template("profile.html")
+            name=text('name',100); email=text('email',254).lower(); phone=text('phone',25)
+            if len(name)<2 or not email_valid(email) or (phone and not re.fullmatch(r'[+0-9() -]{7,25}',phone)): raise ValueError('Enter a valid name, email and phone.')
+            with get_db() as db: db.execute('UPDATE users SET name=%s,email=%s,phone=%s WHERE id=%s',(name,email,phone or None,g.user['id']))
+            flash('Profile updated.','success')
+        except ValueError as e: flash(str(e),'error')
+        except psycopg.errors.UniqueViolation: flash('Email is already in use.','error')
+        return redirect(url_for('customer_profile'))
+    return render_template('profile.html')
 
-
-@app.route("/account/addresses", methods=["GET", "POST"])
-@roles_required("customer")
+def address_values():
+    fields=[text('label',40,'Home') or 'Home',text('recipient_name',100) or g.user['name'],text('phone',25) or g.user['phone'],text('address_line1',180),text('address_line2',180),text('landmark',180),text('city',100),text('state',100,'Karnataka'),text('pincode',6)]
+    if len(fields[3])<4 or not fields[6] or not fields[7] or fields[8] not in PINS or (fields[2] and not re.fullmatch(r'[+0-9() -]{7,25}',fields[2])): raise ValueError('Enter a complete address, valid phone and serviceable PIN code.')
+    if len(', '.join(x for x in fields[3:8] if x))>500: raise ValueError('Full address must be at most 500 characters.')
+    return fields
+@app.route('/account/addresses',methods=['GET','POST'])
+@roles_required('customer')
 def customer_addresses():
-    if request.method == "POST":
-        label = request.form.get("label", "Home").strip()[:40] or "Home"
-        recipient = request.form.get("recipient_name", "").strip()[:100]
-        phone = request.form.get("phone", "").strip()[:25]
-        line1 = request.form.get("address_line1", "").strip()
-        line2 = request.form.get("address_line2", "").strip()
-        landmark = request.form.get("landmark", "").strip()
-        city = request.form.get("city", "").strip()
-        state = request.form.get("state", "Karnataka").strip()
-        pincode = request.form.get("pincode", "").strip()
-        make_default = request.form.get("is_default") == "on"
-        if len(line1) < 4 or len(line1) > 180 or not city or not state or not re.fullmatch(r"\d{6}", pincode):
-            flash("Enter a complete address and a valid six-digit PIN code.", "error")
-            return redirect(url_for("customer_addresses"))
-        if pincode not in SERVICE_PINCODES:
-            flash("This PIN code is not currently in the configured EcoLift service area.", "error")
-            return redirect(url_for("customer_addresses"))
-        with get_db() as conn:
-            existing = conn.execute("SELECT COUNT(*) AS n FROM customer_addresses WHERE customer_id=%s AND is_active=true", (g.user["id"],)).fetchone()["n"]
-            default_flag = make_default or existing == 0
-            if default_flag:
-                conn.execute("UPDATE customer_addresses SET is_default=false WHERE customer_id=%s", (g.user["id"],))
-            conn.execute("""INSERT INTO customer_addresses(customer_id,label,recipient_name,phone,address_line1,address_line2,
-                landmark,city,state,pincode,is_default) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (g.user["id"], label, recipient or g.user["name"], phone or g.user.get("phone"), line1, line2 or None,
-                 landmark or None, city, state, pincode, default_flag))
-        flash("Address saved successfully.", "success")
-        return redirect(url_for("customer_addresses"))
-    addresses = get_customer_addresses(g.user["id"])
-    return render_template("addresses.html", addresses=addresses)
-
-
-@app.route("/account/addresses/<int:address_id>/edit", methods=["GET", "POST"])
-@roles_required("customer")
+    if request.method=='POST':
+        try:
+            vals=address_values()
+            with get_db() as db:
+                db.execute('SELECT id FROM users WHERE id=%s FOR UPDATE',(g.user['id'],)); default=not addresses(db,g.user['id']) or request.form.get('is_default')=='on'
+                if default: db.execute('UPDATE customer_addresses SET is_default=false WHERE customer_id=%s',(g.user['id'],))
+                db.execute('INSERT INTO customer_addresses(customer_id,label,recipient_name,phone,address_line1,address_line2,landmark,city,state,pincode,is_default) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(g.user['id'],*vals,default))
+            flash('Address saved.','success')
+        except ValueError as e: flash(str(e),'error')
+        return redirect(url_for('customer_addresses'))
+    with get_db() as db: rows=addresses(db,g.user['id'])
+    return render_template('addresses.html',addresses=rows)
+@app.route('/account/addresses/<int:address_id>/edit',methods=['GET','POST'])
+@roles_required('customer')
 def edit_address(address_id):
-    with get_db() as conn:
-        address = conn.execute("SELECT * FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active=true", (address_id, g.user["id"])).fetchone()
-    if not address:
-        abort(404)
-    if request.method == "POST":
-        label = request.form.get("label", "Home").strip()[:40] or "Home"
-        recipient = request.form.get("recipient_name", "").strip()[:100]
-        phone = request.form.get("phone", "").strip()[:25]
-        line1 = request.form.get("address_line1", "").strip()
-        line2 = request.form.get("address_line2", "").strip()
-        landmark = request.form.get("landmark", "").strip()
-        city = request.form.get("city", "").strip()
-        state = request.form.get("state", "Karnataka").strip()
-        pincode = request.form.get("pincode", "").strip()
-        if len(line1) < 4 or len(line1) > 180 or not city or not state or not re.fullmatch(r"\d{6}", pincode):
-            flash("Enter a complete address and a valid six-digit PIN code.", "error")
-            return redirect(url_for("edit_address", address_id=address_id))
-        if pincode not in SERVICE_PINCODES:
-            flash("This PIN code is not currently in the configured EcoLift service area.", "error")
-            return redirect(url_for("edit_address", address_id=address_id))
-        with get_db() as conn:
-            conn.execute("""UPDATE customer_addresses SET label=%s,recipient_name=%s,phone=%s,address_line1=%s,
-                address_line2=%s,landmark=%s,city=%s,state=%s,pincode=%s,updated_at=now()
-                WHERE id=%s AND customer_id=%s AND is_active=true""",
-                (label, recipient or g.user["name"], phone or g.user.get("phone"), line1, line2 or None,
-                 landmark or None, city, state, pincode, address_id, g.user["id"]))
-        flash("Address updated successfully.", "success")
-        return redirect(url_for("customer_addresses"))
-    return render_template("address_edit.html", address=address)
-
-
-@app.post("/account/addresses/<int:address_id>/default")
-@roles_required("customer")
+    with get_db() as db:
+        row=db.execute('SELECT * FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active',(address_id,g.user['id'])).fetchone()
+        if not row: abort(404)
+        if request.method=='POST':
+            try: vals=address_values()
+            except ValueError as e: return fail(e,'edit_address',address_id=address_id)
+            db.execute('UPDATE customer_addresses SET label=%s,recipient_name=%s,phone=%s,address_line1=%s,address_line2=%s,landmark=%s,city=%s,state=%s,pincode=%s,updated_at=now() WHERE id=%s AND customer_id=%s AND is_active',(*vals,address_id,g.user['id']))
+            flash('Address updated.','success'); return redirect(url_for('customer_addresses'))
+    return render_template('address_edit.html',address=row)
+@app.post('/account/addresses/<int:address_id>/default')
+@roles_required('customer')
 def set_default_address(address_id):
-    with get_db() as conn:
-        address = conn.execute("SELECT id FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active=true FOR UPDATE", (address_id, g.user["id"])).fetchone()
-        if not address:
-            abort(404)
-        conn.execute("UPDATE customer_addresses SET is_default=false WHERE customer_id=%s", (g.user["id"],))
-        conn.execute("UPDATE customer_addresses SET is_default=true,updated_at=now() WHERE id=%s", (address_id,))
-    flash("Default address updated.", "success")
-    return redirect(url_for("customer_addresses"))
-
-
-@app.post("/account/addresses/<int:address_id>/delete")
-@roles_required("customer")
+    with get_db() as db:
+        db.execute('SELECT id FROM users WHERE id=%s FOR UPDATE',(g.user['id'],))
+        if not db.execute('SELECT 1 FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active',(address_id,g.user['id'])).fetchone(): abort(404)
+        db.execute('UPDATE customer_addresses SET is_default=false WHERE customer_id=%s',(g.user['id'],)); db.execute('UPDATE customer_addresses SET is_default=true WHERE id=%s',(address_id,))
+    return redirect(url_for('customer_addresses'))
+@app.post('/account/addresses/<int:address_id>/delete')
+@roles_required('customer')
 def delete_address(address_id):
-    with get_db() as conn:
-        address = conn.execute("SELECT id,is_default FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active=true FOR UPDATE", (address_id, g.user["id"])).fetchone()
-        if not address:
-            abort(404)
-        conn.execute("UPDATE customer_addresses SET is_active=false,is_default=false,updated_at=now() WHERE id=%s", (address_id,))
-        if address["is_default"]:
-            replacement = conn.execute("SELECT id FROM customer_addresses WHERE customer_id=%s AND is_active=true ORDER BY created_at DESC LIMIT 1", (g.user["id"],)).fetchone()
-            if replacement:
-                conn.execute("UPDATE customer_addresses SET is_default=true WHERE id=%s", (replacement["id"],))
-    flash("Address removed from your address book.", "success")
-    return redirect(url_for("customer_addresses"))
+    with get_db() as db:
+        db.execute('SELECT id FROM users WHERE id=%s FOR UPDATE',(g.user['id'],))
+        row=db.execute('UPDATE customer_addresses SET is_active=false,is_default=false WHERE id=%s AND customer_id=%s AND is_active RETURNING id',(address_id,g.user['id'])).fetchone()
+        if not row: abort(404)
+        active=addresses(db,g.user['id'])
+        if active and not any(a['is_default'] for a in active): db.execute('UPDATE customer_addresses SET is_default=true WHERE id=%s',(active[0]['id'],))
+    return redirect(url_for('customer_addresses'))
 
+# Photos are normalized to JPEG, stored in PostgreSQL, and served only after authorization.
+def read_photos():
+    uploads=[f for f in request.files.getlist('photos') if f and f.filename]
+    if len(uploads)>3: raise ValueError('Upload at most three photos.')
+    result=[]
+    for f in uploads:
+        data=f.stream.read(4*1024*1024+1)
+        if len(data)>4*1024*1024 or not data: raise ValueError('Each photo must be non-empty and at most 4 MB.')
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format not in {'JPEG','PNG','WEBP'} or im.width*im.height>20_000_000: raise ValueError('Use JPEG, PNG or WebP images up to 20 megapixels.')
+                im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((1600,1600)); output=io.BytesIO(); im.save(output,'JPEG',quality=83); result.append(output.getvalue())
+        except (UnidentifiedImageError,OSError,Image.DecompressionBombError): raise ValueError('Invalid or damaged photo.') from None
+    return result
 
-@app.route("/book", methods=["GET", "POST"])
-@roles_required("customer")
+def count_slot(db,day,slot,exclude=0):
+    return db.execute("SELECT count(*) AS n FROM bookings WHERE pickup_date=%s AND slot=%s AND status NOT IN ('cancelled','rejected') AND id<>%s",(day,slot,exclude)).fetchone()['n']
+
+@app.get('/api/availability')
+@roles_required('customer')
+def availability():
+    try: day=date.fromisoformat(request.args.get('date',''))
+    except ValueError: return jsonify(error='Invalid date'),400
+    if not today()<=day<=today()+timedelta(days=30): return jsonify(error='Date outside booking window'),400
+    with get_db() as db:
+        exclude=0
+        if request.args.get('exclude'):
+            try: candidate=int(request.args['exclude'])
+            except ValueError: return jsonify(error='Invalid booking'),400
+            row=booking_for(db,candidate)
+            if row['status'] in EDITABLE: exclude=candidate
+        return jsonify(slots=[dict(slot=s,remaining=max(0,CAPACITY-count_slot(db,day,s,exclude)) if slot_open(day,s) else 0) for s in SLOTS])
+
+def booking_input(db,old=None):
+    addr=db.execute('SELECT * FROM customer_addresses WHERE id=%s AND customer_id=%s AND is_active',(int(request.form.get('address_id','0')),g.user['id'])).fetchone()
+    cat=db.execute('SELECT * FROM waste_categories WHERE code=%s AND is_active',(request.form.get('waste_type',''),)).fetchone()
+    if not addr or addr['pincode'] not in PINS or not cat: raise ValueError('Select a valid serviceable address and waste category.')
+    service=request.form.get('service_type','standard'); unit=request.form.get('quantity_unit','kg'); value=request.form.get('quantity_value',request.form.get('weight',''))
+    if cat['code'] in SPECIAL and service=='standard': raise ValueError('This category requires special or bulk service and staff review.')
+    q=quote(value,unit,service,cat['rate_per_kg']); day=date.fromisoformat(request.form.get('pickup_date','')); slot=request.form.get('slot','')
+    if not today()<=day<=today()+timedelta(days=30) or not slot_open(day,slot): raise ValueError('Select an upcoming time slot within 30 days.')
+    address=', '.join(x for x in [addr['address_line1'],addr['address_line2'],addr['landmark'],addr['city'],addr['state']] if x)
+    if len(address)>500: raise ValueError('Saved address exceeds 500 characters. Edit it first.')
+    notes=(text('gate_access',180),text('floor_number',40),text('special_instructions',500))
+    if service!='standard' and len(notes[2])<5: raise ValueError('Describe special or bulk materials in collection instructions.')
+    return addr,cat,service,unit,q,day,slot,address,notes
+
+def booking_page(old=None):
+    with get_db() as db: addrs=addresses(db,g.user['id']); cats=categories(db)
+    if not addrs: return redirect(url_for('customer_addresses'))
+    return render_template('book.html',addresses=addrs,waste_types=cats,slots=SLOTS,min_date=today().isoformat(),max_date=(today()+timedelta(days=30)).isoformat(),idem=secrets.token_urlsafe(24),old=old,units=UNITS,services=SERVICES,minimum=MINIMUM)
+@app.route('/book',methods=['GET','POST'])
+@roles_required('customer')
 def book():
-    addresses = get_customer_addresses(g.user["id"])
-    if not addresses:
-        flash("Add a pickup address before creating a booking.", "info")
-        return redirect(url_for("customer_addresses"))
-    with get_db() as conn:
-        categories = conn.execute("SELECT * FROM waste_categories WHERE is_active=true ORDER BY sort_order").fetchall()
-    category_map = {item["code"]: item for item in categories}
-    if request.method == "POST":
-        try:
-            address_id = int(request.form.get("address_id", "0"))
-            kg = Decimal(request.form.get("weight", ""))
-            day = date.fromisoformat(request.form.get("pickup_date", ""))
-        except Exception:
-            flash("Choose a saved address, valid quantity and pickup date.", "error")
-            return redirect(url_for("book"))
-        category_code = request.form.get("waste_type", "")
-        slot = request.form.get("slot", "")
-        idem = request.form.get("idempotency_key", "")
-        category = category_map.get(category_code)
-        address = next((a for a in addresses if a["id"] == address_id), None)
-        if not address or not category:
-            flash("Select a valid saved address and waste category.", "error")
-            return redirect(url_for("book"))
-        if kg <= 0 or kg > 100 or day < date.today() or day > date.today() + timedelta(days=30) or slot not in SLOTS:
-            flash("Choose a date within the next 30 days, a valid time slot and weight up to 100 kg.", "error")
-            return redirect(url_for("book"))
-        if not idem or len(idem) > 100:
-            flash("Refresh the booking page and try again.", "error")
-            return redirect(url_for("book"))
-        rate = Decimal(category["rate_per_kg"])
-        total = (rate * kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        full_address = ", ".join(part for part in [address["address_line1"], address["address_line2"], address["landmark"], address["city"], address["state"]] if part)
-        try:
-            with get_db() as conn:
-                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{day.isoformat()}:{slot}",))
-                existing = conn.execute("SELECT id FROM bookings WHERE idempotency_key=%s", (idem,)).fetchone()
-                if existing:
-                    flash("This booking was already submitted.", "info")
-                    return redirect(url_for("dashboard"))
-                count = conn.execute("SELECT COUNT(*) AS n FROM bookings WHERE pickup_date=%s AND slot=%s AND status NOT IN ('cancelled','rejected')", (day, slot)).fetchone()["n"]
-                if count >= CAPACITY:
-                    flash("That slot is full. Please choose another time.", "error")
-                    return redirect(url_for("book"))
-                booking = conn.execute("""INSERT INTO bookings(customer_id,address_id,pincode,address,waste_type,waste_label,weight_kg,
-                    pickup_date,slot,price_inr,status,idempotency_key,gate_access,floor_number,special_instructions)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'requested',%s,%s,%s,%s) RETURNING id""",
-                    (g.user["id"], address_id, address["pincode"], full_address, category_code, category["name"], kg,
-                     day, slot, total, idem, request.form.get("gate_access", "").strip()[:180] or None,
-                     request.form.get("floor_number", "").strip()[:40] or None,
-                     request.form.get("special_instructions", "").strip()[:500] or None)).fetchone()
-                conn.execute("INSERT INTO booking_events(booking_id,actor_id,old_status,new_status,note) VALUES(%s,%s,NULL,'requested','Booking created')", (booking["id"], g.user["id"]))
-            flash(f"Booking #{booking['id']} received. Final service confirmation will appear here.", "success")
-            return redirect(url_for("dashboard"))
-        except Exception:
-            app.logger.exception("Booking creation failed")
-            flash("We couldn't place that booking. Please try again.", "error")
-    return render_template("book.html", addresses=addresses, waste_types=categories, slots=SLOTS,
-        min_date=date.today().isoformat(), max_date=(date.today() + timedelta(days=30)).isoformat(), idem=secrets.token_urlsafe(24))
-
-
-@app.get("/admin")
-@roles_required("admin")
-def admin_dashboard():
-    with get_db() as conn:
-        bookings = conn.execute("""SELECT b.*,u.name AS customer_name,u.email AS customer_email,w.name AS worker_name
-            FROM bookings b JOIN users u ON u.id=b.customer_id LEFT JOIN users w ON w.id=b.worker_id
-            ORDER BY b.created_at DESC LIMIT 100""").fetchall()
-        workers = conn.execute("SELECT id,name,email FROM users WHERE role='worker' AND is_active=true ORDER BY name").fetchall()
-        stats = conn.execute("""SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE status='requested') AS requested,
-            COUNT(*) FILTER (WHERE status='assigned') AS assigned,COUNT(*) FILTER (WHERE status='completed') AS completed FROM bookings""").fetchone()
-    return render_template("admin.html", bookings=bookings, workers=workers, stats=stats)
-
-
-@app.post("/admin/worker")
-@roles_required("admin")
-def create_worker():
-    name = request.form.get("name", "").strip()
-    email = request.form.get("email", "").strip().lower()
-    password = request.form.get("password", "")
-    if len(name) < 2 or "@" not in email or len(password) < 10:
-        flash("Enter worker name, valid email and password of at least 10 characters.", "error")
-        return redirect(url_for("admin_dashboard"))
+    if request.method=='GET': return booking_page()
     try:
-        with get_db() as conn:
-            conn.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'worker')", (name, email, generate_password_hash(password)))
-        flash("Worker account created.", "success")
-    except psycopg.errors.UniqueViolation:
-        flash("That email is already registered.", "error")
-    return redirect(url_for("admin_dashboard"))
+        idem=text('idempotency_key',64)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{20,64}',idem): raise ValueError('Refresh the booking form and retry.')
+        photos=read_photos(); pattern=request.form.get('recurrence_pattern','once'); count=int(request.form.get('occurrences','1'))
+        with get_db() as db:
+            lock_operations(db)
+            existing=db.execute('SELECT id,customer_id FROM bookings WHERE idempotency_key=%s',(idem,)).fetchone()
+            if existing:
+                if existing['customer_id']!=g.user['id']: abort(409)
+                return redirect(url_for('booking_detail',booking_id=existing['id']))
+            addr,cat,service,unit,q,day,slot,address,notes=booking_input(db)
+            days=schedule(day,pattern,count)
+            for d in days:
+                if not slot_open(d,slot) or count_slot(db,d,slot)>=CAPACITY: raise ValueError(f'{d}: selected time slot is unavailable. No bookings were created.')
+            group=secrets.token_urlsafe(18) if len(days)>1 else None; first=None
+            for i,d in enumerate(days):
+                key=idem if i==0 else f'{idem}:{i}'
+                b=db.execute("""INSERT INTO bookings(customer_id,address_id,pincode,address,waste_type,waste_label,weight_kg,pickup_date,slot,price_inr,status,idempotency_key,gate_access,floor_number,special_instructions,service_type,quantity_unit,quantity_value,rate_snapshot,fee_snapshot,minimum_snapshot,recurrence_group,recurrence_pattern,review_required) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'requested',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",(g.user['id'],addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],d,slot,q['total'],key,*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],group,pattern,service!='standard')).fetchone()['id']
+                for photo in photos: db.execute('INSERT INTO booking_photos(booking_id,content) VALUES(%s,%s)',(b,photo))
+                event(db,b,None,'requested','Booking created'); notify(db,g.user['id'],b,f'Booking #{b} requested for {d}, {slot}. Awaiting EcoLift confirmation.')
+                if first is None: first=b
+        flash(f'{len(days)} pickup request(s) created.','success'); return redirect(url_for('booking_detail',booking_id=first))
+    except (ValueError,OverflowError) as e: return fail(e,'book')
 
+@app.get('/bookings/<int:booking_id>')
+@login_required
+def booking_detail(booking_id):
+    with get_db() as db:
+        b=booking_for(db,booking_id); events=db.execute('SELECT * FROM booking_events WHERE booking_id=%s ORDER BY created_at,id',(booking_id,)).fetchall(); photos=db.execute('SELECT id FROM booking_photos WHERE booking_id=%s ORDER BY id',(booking_id,)).fetchall(); feedback=db.execute('SELECT * FROM feedback WHERE booking_id=%s',(booking_id,)).fetchone(); siblings=db.execute('SELECT id,pickup_date,status FROM bookings WHERE recurrence_group=%s ORDER BY pickup_date',(b['recurrence_group'],)).fetchall() if b['recurrence_group'] and g.user['role']!='worker' else []
+    return render_template('booking_detail.html',b=b,events=events,photos=photos,feedback=feedback,siblings=siblings,editable=b['status'] in EDITABLE)
+@app.get('/api/bookings/<int:booking_id>/timeline')
+@login_required
+def booking_timeline(booking_id):
+    with get_db() as db:
+        b=booking_for(db,booking_id)
+        rows=db.execute('SELECT new_status,note,created_at FROM booking_events WHERE booking_id=%s ORDER BY created_at,id',(booking_id,)).fetchall()
+    return jsonify(status=b['status'],events=[dict(status=e['new_status'],note=e['note'] or '',at=e['created_at'].isoformat()) for e in rows])
+@app.get('/bookings/<int:booking_id>/photos/<int:photo_id>')
+@login_required
+def booking_photo(booking_id,photo_id):
+    with get_db() as db:
+        booking_for(db,booking_id); row=db.execute('SELECT content FROM booking_photos WHERE id=%s AND booking_id=%s',(photo_id,booking_id)).fetchone()
+    if not row: abort(404)
+    return send_file(io.BytesIO(bytes(row['content'])),mimetype='image/jpeg',download_name='waste.jpg',max_age=0)
+@app.route('/bookings/<int:booking_id>/edit',methods=['GET','POST'])
+@roles_required('customer')
+def edit_booking(booking_id):
+    if request.method=='GET':
+        with get_db() as db: b=booking_for(db,booking_id)
+        if b['status'] not in EDITABLE: return fail('This pickup can no longer be modified.','booking_detail',booking_id=booking_id)
+        return booking_page(b)
+    try:
+        photos=read_photos()
+        with get_db() as db:
+            lock_operations(db); b=booking_for(db,booking_id,True)
+            if b['status'] not in EDITABLE: raise ValueError('This pickup can no longer be modified.')
+            addr,cat,service,unit,q,day,slot,address,notes=booking_input(db,b)
+            if count_slot(db,day,slot,booking_id)>=CAPACITY: raise ValueError('This slot is full.')
+            if photos or request.form.get('remove_photos')=='on':
+                db.execute('DELETE FROM booking_photos WHERE booking_id=%s',(booking_id,))
+                for photo in photos: db.execute('INSERT INTO booking_photos(booking_id,content) VALUES(%s,%s)',(booking_id,photo))
+            db.execute("""UPDATE bookings SET address_id=%s,pincode=%s,address=%s,waste_type=%s,waste_label=%s,weight_kg=%s,pickup_date=%s,slot=%s,price_inr=%s,gate_access=%s,floor_number=%s,special_instructions=%s,service_type=%s,quantity_unit=%s,quantity_value=%s,rate_snapshot=%s,fee_snapshot=%s,minimum_snapshot=%s,review_required=%s,status='requested',worker_id=NULL,updated_at=now() WHERE id=%s""",(addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],day,slot,q['total'],*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],service!='standard',booking_id))
+            event(db,booking_id,b['status'],'requested','Customer modified/rescheduled; reconfirmation required'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} updated; awaiting reconfirmation.')
+        flash('Booking updated. EcoLift will reconfirm the pickup.','success')
+    except ValueError as e: return fail(e,'edit_booking',booking_id=booking_id)
+    return redirect(url_for('booking_detail',booking_id=booking_id))
+@app.post('/bookings/<int:booking_id>/cancel')
+@roles_required('customer')
+def cancel_booking(booking_id):
+    try:
+        reason=text('reason',500) or 'Customer cancelled'
+        with get_db() as db:
+            lock_operations(db); b=booking_for(db,booking_id,True)
+            if b['status'] not in EDITABLE: raise ValueError('Cancellation is unavailable after collection starts.')
+            db.execute("UPDATE bookings SET status='cancelled',cancel_reason=%s,worker_id=NULL,updated_at=now() WHERE id=%s",(reason,booking_id)); event(db,booking_id,b['status'],'cancelled','Customer cancelled'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} cancelled.')
+    except ValueError as e: return fail(e,'booking_detail',booking_id=booking_id)
+    return redirect(url_for('booking_detail',booking_id=booking_id))
+@app.post('/bookings/<int:booking_id>/feedback')
+@roles_required('customer')
+def leave_feedback(booking_id):
+    try:
+        rating=int(request.form.get('rating','0')); comment=text('comment',1000)
+        if not 1<=rating<=5: raise ValueError('Select 1–5 stars.')
+        with get_db() as db:
+            b=booking_for(db,booking_id,True)
+            if b['status']!='completed': raise ValueError('Feedback is available after completion.')
+            db.execute('INSERT INTO feedback(booking_id,rating,comment) VALUES(%s,%s,%s) ON CONFLICT(booking_id) DO UPDATE SET rating=EXCLUDED.rating,comment=EXCLUDED.comment',(booking_id,rating,comment))
+        flash('Thank you for your feedback.','success')
+    except ValueError as e: return fail(e,'booking_detail',booking_id=booking_id)
+    return redirect(url_for('booking_detail',booking_id=booking_id))
+@app.get('/bookings/<int:booking_id>/invoice.pdf')
+@roles_required('customer','admin')
+def invoice(booking_id):
+    with get_db() as db: b=booking_for(db,booking_id)
+    if b['status']!='completed': abort(409,description='Invoice is available after collection completion.')
+    out=io.BytesIO(); pdf=canvas.Canvas(out,pagesize=A4); pdf.setTitle(f'EcoLift service invoice {booking_id}'); pdf.setFont('Helvetica-Bold',23); pdf.setFillColorRGB(.02,.27,.13); pdf.drawString(45,790,'EcoLift | Service invoice'); pdf.setFont('Helvetica',11); pdf.setFillColorRGB(.12,.17,.14)
+    lines=[f'Invoice reference: EL-{booking_id:06d}',f'Pickup date: {b["pickup_date"]} / {b["slot"]}',f'Waste category: {b["waste_label"]}',f'Estimated weight: {b["weight_kg"]} kg',f'Service: {b["service_type"]}',f'Collection charge: INR {b["price_inr"]:.2f}','Payment status: not recorded (payment integration pending).','This is a service charge statement, not a GST tax invoice.']
+    for i,line in enumerate(lines): pdf.drawString(45,747-i*26,line)
+    pdf.showPage(); pdf.save(); out.seek(0); return send_file(out,mimetype='application/pdf',as_attachment=True,download_name=f'EcoLift-invoice-{booking_id}.pdf')
+@app.route('/support',methods=['GET','POST'])
+@roles_required('customer')
+def support():
+    if request.method=='POST':
+        try:
+            subject=text('subject',120); message=text('message',2000); bid=int(request.form['booking_id']) if request.form.get('booking_id') else None
+            if len(subject)<3 or len(message)<10: raise ValueError('Enter a subject and a message of at least 10 characters.')
+            with get_db() as db:
+                if bid: booking_for(db,bid)
+                db.execute('INSERT INTO support_tickets(customer_id,booking_id,subject,message) VALUES(%s,%s,%s,%s)',(g.user['id'],bid,subject,message))
+            flash('Support ticket submitted.','success')
+        except ValueError as e: return fail(e,'support')
+        return redirect(url_for('support'))
+    with get_db() as db:
+        tickets=db.execute('SELECT * FROM support_tickets WHERE customer_id=%s ORDER BY created_at DESC',(g.user['id'],)).fetchall(); bookings=db.execute('SELECT id,waste_label FROM bookings WHERE customer_id=%s ORDER BY id DESC',(g.user['id'],)).fetchall()
+    return render_template('support.html',tickets=tickets,bookings=bookings)
+@app.get('/notifications')
+@login_required
+def notifications():
+    with get_db() as db: rows=db.execute('SELECT * FROM notifications WHERE user_id=%s ORDER BY id DESC',(g.user['id'],)).fetchall()
+    return render_template('notifications.html',notifications=rows)
+@app.post('/notifications/read')
+@login_required
+def mark_notifications():
+    with get_db() as db: db.execute('UPDATE notifications SET is_read=true WHERE user_id=%s',(g.user['id'],))
+    return redirect(url_for('notifications'))
 
-@app.post("/admin/booking/<int:booking_id>")
-@roles_required("admin")
+@app.get('/admin')
+@roles_required('admin')
+def admin_dashboard():
+    with get_db() as db:
+        rows=db.execute('SELECT b.*,u.name AS customer_name,w.name AS worker_name FROM bookings b JOIN users u ON u.id=b.customer_id LEFT JOIN users w ON w.id=b.worker_id ORDER BY b.created_at DESC LIMIT 150').fetchall(); workers=db.execute("SELECT id,name,email FROM users WHERE role='worker' AND is_active ORDER BY name").fetchall(); stats=db.execute("SELECT count(*) AS total,count(*) FILTER (WHERE status='requested') AS requested,count(*) FILTER (WHERE status='assigned') AS assigned,count(*) FILTER (WHERE status='completed') AS completed FROM bookings").fetchone(); tickets=db.execute('SELECT t.*,u.name FROM support_tickets t JOIN users u ON u.id=t.customer_id ORDER BY t.id DESC LIMIT 100').fetchall(); pending=db.execute("SELECT count(*) AS n FROM email_outbox WHERE status='pending'").fetchone()['n']; failed=db.execute("SELECT count(*) AS n FROM email_outbox WHERE status='failed'").fetchone()['n']
+    return render_template('admin.html',bookings=rows,workers=workers,stats=stats,tickets=tickets,pending=pending,failed=failed)
+@app.post('/admin/worker')
+@roles_required('admin')
+def create_worker():
+    try:
+        name=text('name',100); email=text('email',254).lower(); password=request.form.get('password','')
+        if len(name)<2 or not email_valid(email) or not 10<=len(password)<=128: raise ValueError('Enter a valid worker name, email and password (10–128 characters).')
+        with get_db() as db: db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'worker')",(name,email,generate_password_hash(password)))
+        flash('Worker account created.','success')
+    except ValueError as e: return fail(e,'admin_dashboard')
+    except psycopg.errors.UniqueViolation: return fail('Email already exists.','admin_dashboard')
+    return redirect(url_for('admin_dashboard'))
+@app.post('/admin/booking/<int:booking_id>')
+@roles_required('admin')
 def update_booking(booking_id):
-    action = request.form.get("action")
-    worker_id = request.form.get("worker_id") or None
-    allowed = {"confirm": "confirmed", "assign": "assigned", "reject": "rejected", "cancel": "cancelled"}
-    if action not in allowed:
-        abort(400)
-    with get_db() as conn:
-        booking = conn.execute("SELECT * FROM bookings WHERE id=%s FOR UPDATE", (booking_id,)).fetchone()
-        if not booking:
-            abort(404)
-        if action == "assign":
-            worker = conn.execute("SELECT id FROM users WHERE id=%s AND role='worker' AND is_active=true", (worker_id,)).fetchone()
-            if not worker:
-                flash("Choose an active worker.", "error")
-                return redirect(url_for("admin_dashboard"))
-            busy = conn.execute("SELECT id FROM bookings WHERE worker_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s", (worker_id, booking["pickup_date"], booking["slot"], booking_id)).fetchone()
-            if busy:
-                flash("That worker already has a job in this slot.", "error")
-                return redirect(url_for("admin_dashboard"))
-        old = booking["status"]
-        if old in ("completed", "rejected", "cancelled"):
-            flash("This booking is already closed.", "error")
-            return redirect(url_for("admin_dashboard"))
-        conn.execute("UPDATE bookings SET status=%s,worker_id=%s,updated_at=now() WHERE id=%s", (allowed[action], worker_id if action == "assign" else booking["worker_id"], booking_id))
-        conn.execute("INSERT INTO booking_events(booking_id,actor_id,old_status,new_status,note) VALUES(%s,%s,%s,%s,%s)", (booking_id, g.user["id"], old, allowed[action], "Admin action"))
-    flash(f"Booking #{booking_id} updated.", "success")
-    return redirect(url_for("admin_dashboard"))
-
-
-@app.get("/worker")
-@roles_required("worker")
+    action=request.form.get('action'); allowed={'confirm':('requested','confirmed'),'assign':('confirmed','assigned'),'reject':('requested','rejected'),'cancel':(None,'cancelled')}
+    if action not in allowed: abort(400)
+    try:
+        with get_db() as db:
+            lock_operations(db); b=booking_for(db,booking_id,True); before,after=allowed[action]
+            if b['status'] not in EDITABLE or (before and b['status']!=before): raise ValueError('Invalid booking status transition.')
+            if b['review_required'] and action=='confirm' and request.form.get('review_approved')!='on': raise ValueError('Approve special/bulk material eligibility before confirmation.')
+            worker=None
+            if action=='assign':
+                worker=int(request.form.get('worker_id') or 0)
+                if not db.execute("SELECT id FROM users WHERE id=%s AND role='worker' AND is_active",(worker,)).fetchone(): raise ValueError('Choose an active worker.')
+                if db.execute("SELECT id FROM bookings WHERE worker_id=%s AND pickup_date=%s AND slot=%s AND status IN ('assigned','in_progress') AND id<>%s",(worker,b['pickup_date'],b['slot'],booking_id)).fetchone(): raise ValueError('Worker already has a job at this time.')
+            db.execute('UPDATE bookings SET status=%s,worker_id=%s,updated_at=now() WHERE id=%s',(after,worker,booking_id)); event(db,booking_id,b['status'],after,'Admin '+action); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {after.replace("_"," ")}.')
+        flash('Booking updated.','success')
+    except ValueError as e: return fail(e,'admin_dashboard')
+    return redirect(url_for('admin_dashboard'))
+@app.post('/admin/support/<int:ticket_id>')
+@roles_required('admin')
+def reply_ticket(ticket_id):
+    try:
+        reply=text('reply',2000); status=request.form.get('status')
+        if not reply or status not in {'open','resolved'}: raise ValueError('Enter a reply and valid ticket status.')
+        with get_db() as db:
+            t=db.execute('UPDATE support_tickets SET reply=%s,status=%s,updated_at=now() WHERE id=%s RETURNING customer_id,booking_id',(reply,status,ticket_id)).fetchone()
+            if not t: abort(404)
+            notify(db,t['customer_id'],t['booking_id'],f'Support ticket #{ticket_id} has a response. View it in the support centre.')
+    except ValueError as e: return fail(e,'admin_dashboard')
+    return redirect(url_for('admin_dashboard'))
+@app.get('/worker')
+@roles_required('worker')
 def worker_dashboard():
-    with get_db() as conn:
-        bookings = conn.execute("""SELECT b.*,u.name AS customer_name,u.email AS customer_email FROM bookings b
-            JOIN users u ON u.id=b.customer_id WHERE b.worker_id=%s ORDER BY b.pickup_date,b.slot""", (g.user["id"],)).fetchall()
-    return render_template("worker.html", bookings=bookings)
-
-
-@app.post("/worker/booking/<int:booking_id>")
-@roles_required("worker")
+    with get_db() as db: rows=db.execute('SELECT b.*,u.name AS customer_name FROM bookings b JOIN users u ON u.id=b.customer_id WHERE b.worker_id=%s ORDER BY b.pickup_date,b.slot',(g.user['id'],)).fetchall()
+    return render_template('worker.html',bookings=rows)
+@app.post('/worker/booking/<int:booking_id>')
+@roles_required('worker')
 def worker_update(booking_id):
-    new_status = request.form.get("status")
-    if new_status not in ("in_progress", "completed"):
-        abort(400)
-    with get_db() as conn:
-        booking = conn.execute("SELECT * FROM bookings WHERE id=%s AND worker_id=%s FOR UPDATE", (booking_id, g.user["id"])).fetchone()
-        if not booking:
-            abort(404)
-        allowed = {"assigned": "in_progress", "in_progress": "completed"}
-        if allowed.get(booking["status"]) != new_status:
-            abort(400, description="Invalid status transition.")
-        conn.execute("UPDATE bookings SET status=%s,updated_at=now() WHERE id=%s", (new_status, booking_id))
-        conn.execute("INSERT INTO booking_events(booking_id,actor_id,old_status,new_status,note) VALUES(%s,%s,%s,%s,%s)", (booking_id, g.user["id"], booking["status"], new_status, "Worker update"))
-    flash("Job status updated.", "success")
-    return redirect(url_for("worker_dashboard"))
-
-
-@app.errorhandler(403)
-def forbidden(_):
-    return render_template("error.html", code=403, message="You don't have permission to view this page."), 403
-
-
-@app.errorhandler(404)
-def not_found(_):
-    return render_template("error.html", code=404, message="The page you're looking for doesn't exist."), 404
-
+    status=request.form.get('status')
+    with get_db() as db:
+        lock_operations(db); b=booking_for(db,booking_id,True)
+        if {'assigned':'in_progress','in_progress':'completed'}.get(b['status'])!=status or status not in {'in_progress','completed'}: abort(400,description='Invalid status transition.')
+        db.execute('UPDATE bookings SET status=%s,updated_at=now() WHERE id=%s',(status,booking_id)); event(db,booking_id,b['status'],status,'Worker update'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id}: {status.replace("_"," ")}.')
+    return redirect(url_for('worker_dashboard'))
 
 @app.errorhandler(400)
-def bad_request(error):
-    return render_template("error.html", code=400, message=getattr(error, "description", "Invalid request.")), 400
+@app.errorhandler(403)
+@app.errorhandler(404)
+@app.errorhandler(409)
+@app.errorhandler(413)
+@app.errorhandler(500)
+def error_page(error):
+    code=error.code; message='Something went wrong. Please try again.' if code==500 else error.description
+    return render_template('error.html',code=code,message=message),code
 
-
-with app.app_context():
-    if os.environ.get("DATABASE_URL"):
-        try:
-            init_db()
-            bootstrap_admin()
-        except Exception:
-            app.logger.exception("Startup database initialization failed")
-
-if __name__ == "__main__":
-    app.run()
+if os.getenv('DATABASE_URL'):
+    if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')
+    init_db(); bootstrap_admin()
+if __name__=='__main__': app.run()
