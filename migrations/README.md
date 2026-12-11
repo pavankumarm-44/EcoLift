@@ -14,3 +14,6 @@ Before upgrade: back up Neon or create a staging branch. Never manually reset th
 
 ## v0.5.0 finance
 `005_payments_finance.sql` adds `booking_payments`, `payment_events`, and refund verification fields. Existing manual refund rows retain their original state and are not treated as verified financial transfers. No booking is backfilled as paid. Back up Neon and test the migration on a branch. See PAYMENT_SETUP.md for payment reconciliation and rollback precautions; do not revert during pending financial transactions.
+
+## 006_communications
+Adds verification/session fields, account token hashes, rate-limit buckets, communication preferences, email outbox metadata and phone message queue. Existing data retained. Back up and test migration on a Neon branch first. See COMMUNICATION_SETUP.md for rollback and session security.

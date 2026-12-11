@@ -11,12 +11,14 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 from database import get_db, init_db, bootstrap_admin
+from communication_operations import queue_notice, queue_account_link, send_email_batch, alert_admins, send_message_batch
+import communication_gateway as communication_gateway
 from admin_rules import PERMISSIONS, permits, amount, refund_transition, csv_bytes
 from booking_rules import SLOTS, CAPACITY, UNITS, SERVICES, MINIMUM, today, slot_open, quote, schedule
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE','true').lower()=='true', PERMANENT_SESSION_LIFETIME=timedelta(days=7), MAX_CONTENT_LENGTH=14*1024*1024, MAX_FORM_MEMORY_SIZE=500000)
-VERSION='0.5.0'
+VERSION='0.6.0'
 PINS=set(os.getenv('SERVICE_PINCODES','560001,560002,560003,560004,560005,560006,560008,560009,560010,560011,560017,560018,560025,560027,560034,560038,560041,560043,560066,560068,560076,560078,560085,560095,560102,560103').split(',')); PINS={p.strip() for p in PINS}
 EDITABLE={'requested','confirmed','assigned'}
 CLOSED={'completed','rejected','cancelled'}
@@ -42,8 +44,9 @@ def load_user():
     g.user=None
     if request.endpoint in {'static','service_worker','manifest','offline','health','health_db','razorpay_webhook'}: return
     if session.get('user_id'):
-        with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role,admin_role FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
-        if not g.user: session.clear()
+        with get_db() as db: g.user=db.execute('SELECT id,name,email,phone,role,admin_role,email_verified_at,session_version FROM users WHERE id=%s AND is_active=true',(session['user_id'],)).fetchone()
+        if not g.user or session.get('session_version',0)!=g.user['session_version']:
+            g.user=None; session.clear()
     if 'csrf_token' not in session: session['csrf_token']=secrets.token_urlsafe(32)
     if request.method=='POST':
         sent=request.form.get('csrf_token') or request.headers.get('X-CSRF-Token','')
@@ -51,12 +54,12 @@ def load_user():
 
 @app.after_request
 def headers(response):
-    if getattr(g,'email_queued',False) and response.status_code<400 and os.getenv('SMTP_AUTO_SEND','false').lower()=='true':
-        try: send_pending(1)
+    if getattr(g,'email_queued',False) and response.status_code<400 and os.getenv('COMMUNICATION_AUTO_SEND',os.getenv('SMTP_AUTO_SEND','false')).lower()=='true':
+        try: send_pending(1); send_message_batch(1)
         except Exception: app.logger.warning('Queued email delivery deferred')
     response.headers.setdefault('X-Content-Type-Options','nosniff')
     response.headers.setdefault('X-Frame-Options','DENY')
-    response.headers.setdefault('Referrer-Policy','same-origin')
+    response.headers.setdefault('Referrer-Policy','no-referrer' if request.endpoint in {'verify_email','reset_password'} else 'same-origin')
     response.headers.setdefault('Permissions-Policy','camera=(), microphone=(), geolocation=()')
     response.headers.setdefault('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
     if request.endpoint not in {'static','manifest','offline'}: response.headers['Cache-Control']='no-store'
@@ -115,31 +118,10 @@ def event(db,bid,old,new,note):
     db.execute('INSERT INTO booking_events(booking_id,actor_id,old_status,new_status,note) VALUES(%s,%s,%s,%s,%s)',(bid,g.user['id'],old,new,note[:250]))
 
 def notify(db,uid,bid,message):
-    g.email_queued=True
-    db.execute('INSERT INTO notifications(user_id,booking_id,message) VALUES(%s,%s,%s)',(uid,bid,message))
-    user=db.execute('SELECT email FROM users WHERE id=%s AND is_active=true',(uid,)).fetchone()
-    if user: db.execute('INSERT INTO email_outbox(recipient,subject,body) VALUES(%s,%s,%s)',(user['email'],'EcoLift booking update',message+'\nSign in to EcoLift to view your booking.'))
+    queue_notice(db,uid,bid,message)
 
 def send_pending(limit=10):
-    host=os.getenv('SMTP_HOST'); sender=os.getenv('SMTP_FROM')
-    if not host or not sender: return 0
-    sent=0
-    for _ in range(limit):
-        with get_db() as db:
-            row=db.execute("SELECT * FROM email_outbox WHERE status='pending' AND attempts<5 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").fetchone()
-            if not row: break
-            msg=EmailMessage(); msg['From']=sender; msg['To']=row['recipient']; msg['Subject']=row['subject']; msg['Message-ID']=f'<ecolift-{row["id"]}@{sender.split("@")[-1]}>'; msg.set_content(row['body'])
-            try:
-                port=int(os.getenv('SMTP_PORT','587'))
-                client=smtplib.SMTP_SSL(host,port,timeout=5,context=ssl.create_default_context()) if port==465 else smtplib.SMTP(host,port,timeout=5)
-                with client as smtp:
-                    if port!=465: smtp.starttls(context=ssl.create_default_context())
-                    if os.getenv('SMTP_USER'): smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD'])
-                    smtp.send_message(msg)
-                db.execute("UPDATE email_outbox SET status='sent',sent_at=now(),attempts=attempts+1 WHERE id=%s",(row['id'],)); sent+=1
-            except Exception:
-                db.execute("UPDATE email_outbox SET attempts=attempts+1,status=CASE WHEN attempts+1>=5 THEN 'failed' ELSE 'pending' END WHERE id=%s",(row['id'],)); app.logger.warning('Email delivery failed; outbox retained'); break
-    return sent
+    return send_email_batch(limit)
 
 @app.cli.command('send-emails')
 def send_emails_command(): print(f'Sent {send_pending(100)} queued emails')
@@ -149,8 +131,8 @@ def send_emails_command(): print(f'Sent {send_pending(100)} queued emails')
 def send_emails():
     admin_permission("support")
     with get_db() as db: audit(db,'email.send','outbox')
-    if not os.getenv('SMTP_HOST') or not os.getenv('SMTP_FROM'): flash('SMTP is not configured; emails remain queued.','info')
-    else: flash(f'{send_pending()} queued email(s) sent.','success')
+    if not communication_gateway.email_ready(): flash('Email provider is not configured; emails remain queued.','info')
+    else: flash(f'{send_pending(1)} queued email(s) accepted by provider.','success')
     return redirect(url_for('admin_dashboard'))
 
 @app.get('/health')
@@ -159,7 +141,7 @@ def health(): return jsonify(status='ok',service='EcoLift',version=VERSION)
 def health_db():
     try:
         with get_db() as db:
-            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='005_payments_finance'").fetchone(): raise RuntimeError('Migration pending')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='006_communications'").fetchone(): raise RuntimeError('Migration pending')
         return jsonify(status='ok',database='connected',version=VERSION)
     except Exception: return jsonify(status='error',database='unavailable or migration pending'),503
 @app.get('/manifest.webmanifest')
@@ -180,8 +162,10 @@ def register():
         try:
             name=text('name',100); email=text('email',254).lower(); password=request.form.get('password','')
             if len(name)<2 or not email_valid(email) or not 10<=len(password)<=128: raise ValueError('Enter a valid name, email and password (10–128 characters).')
-            with get_db() as db: user=db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'customer') RETURNING id",(name,email,generate_password_hash(password))).fetchone()
-            session.clear(); session['user_id']=user['id']; session.permanent=True
+            with get_db() as db:
+                user=db.execute("INSERT INTO users(name,email,password_hash,role) VALUES(%s,%s,%s,'customer') RETURNING id,session_version",(name,email,generate_password_hash(password))).fetchone()
+                queue_account_link(db,user,'verify')
+            session.clear(); session['user_id']=user['id']; session['session_version']=user['session_version']; session.permanent=True
             return redirect(url_for('dashboard'))
         except ValueError as e: flash(str(e),'error')
         except psycopg.errors.UniqueViolation: flash('An account with this email already exists.','error')
@@ -193,7 +177,7 @@ def login():
         with get_db() as db: user=db.execute('SELECT * FROM users WHERE email=%s',(request.form.get('email','').strip().lower()[:254],)).fetchone()
         password=request.form.get('password','')
         if user and user['is_active'] and len(password)<=128 and check_password_hash(user['password_hash'],password):
-            session.clear(); session['user_id']=user['id']; session.permanent=True; return redirect(url_for('dashboard'))
+            session.clear(); session['user_id']=user['id']; session['session_version']=user['session_version']; session.permanent=True; return redirect(url_for('dashboard'))
         flash('Email or password is incorrect.','error')
     return render_template('auth.html',mode='login')
 @app.post('/logout')
@@ -214,7 +198,16 @@ def customer_profile():
         try:
             name=text('name',100); email=text('email',254).lower(); phone=text('phone',25)
             if len(name)<2 or not email_valid(email) or (phone and not re.fullmatch(r'[+0-9() -]{7,25}',phone)): raise ValueError('Enter a valid name, email and phone.')
-            with get_db() as db: db.execute('UPDATE users SET name=%s,email=%s,phone=%s WHERE id=%s',(name,email,phone or None,g.user['id']))
+            with get_db() as db:
+                u=db.execute('SELECT * FROM users WHERE id=%s FOR UPDATE',(g.user['id'],)).fetchone()
+                changed=email!=u['email']
+                if changed and not check_password_hash(u['password_hash'],request.form.get('current_password','')[:128]): raise ValueError('Enter your current password to change email.')
+                db.execute('UPDATE users SET name=%s,email=%s,phone=%s,email_verified_at=CASE WHEN %s THEN NULL ELSE email_verified_at END,session_version=session_version+CASE WHEN %s THEN 1 ELSE 0 END WHERE id=%s',(name,email,phone or None,changed,changed,u['id']))
+                if changed:
+                    db.execute('UPDATE account_tokens SET used_at=now() WHERE user_id=%s AND used_at IS NULL',(u['id'],))
+                    db.execute("UPDATE email_outbox SET status='cancelled',body='[cancelled]' WHERE status='pending' AND recipient=%s AND (user_id=%s OR user_id IS NULL)",(u['email'],u['id']))
+                    queue_account_link(db,u,'verify')
+            if changed: session['session_version']=u['session_version']+1
             flash('Profile updated.','success')
         except ValueError as e: flash(str(e),'error')
         except psycopg.errors.UniqueViolation: flash('Email is already in use.','error')
@@ -349,6 +342,7 @@ def book():
                 b=db.execute("""INSERT INTO bookings(customer_id,address_id,pincode,address,waste_type,waste_label,weight_kg,pickup_date,slot,price_inr,status,idempotency_key,gate_access,floor_number,special_instructions,service_type,quantity_unit,quantity_value,rate_snapshot,fee_snapshot,minimum_snapshot,recurrence_group,recurrence_pattern,review_required) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'requested',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",(g.user['id'],addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],d,slot,q['total'],key,*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],group,pattern,service!='standard')).fetchone()['id']
                 for photo in photos: db.execute('INSERT INTO booking_photos(booking_id,content) VALUES(%s,%s)',(b,photo))
                 event(db,b,None,'requested','Booking created'); notify(db,g.user['id'],b,f'Booking #{b} requested for {d}, {slot}. Awaiting EcoLift confirmation.')
+                alert_admins(db,f'New pickup #{b} requires review.',b)
                 if first is None: first=b
         flash(f'{len(days)} pickup request(s) created.','success'); return redirect(url_for('booking_detail',booking_id=first))
     except (ValueError,OverflowError) as e: return fail(e,'book')
@@ -393,6 +387,7 @@ def edit_booking(booking_id):
             db.execute("""UPDATE bookings SET address_id=%s,pincode=%s,address=%s,waste_type=%s,waste_label=%s,weight_kg=%s,pickup_date=%s,slot=%s,price_inr=%s,gate_access=%s,floor_number=%s,special_instructions=%s,service_type=%s,quantity_unit=%s,quantity_value=%s,rate_snapshot=%s,fee_snapshot=%s,minimum_snapshot=%s,review_required=%s,status='requested',worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s""",(addr['id'],addr['pincode'],address,cat['code'],cat['name'],q['kg'],day,slot,q['total'],*notes,service,unit,q['quantity'],q['rate'],q['fee'],q['minimum'],service!='standard',booking_id))
             event(db,booking_id,b['status'],'requested','Customer modified/rescheduled; reconfirmation required'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} updated; awaiting reconfirmation.')
             if b['worker_id']: notify(db,b['worker_id'],None,f'Pickup #{booking_id} was modified and is no longer assigned to you.')
+            alert_admins(db,f'Pickup #{booking_id} modified; review the new request.',booking_id)
         flash('Booking updated. EcoLift will reconfirm the pickup.','success')
     except ValueError as e: return fail(e,'edit_booking',booking_id=booking_id)
     return redirect(url_for('booking_detail',booking_id=booking_id))
@@ -406,6 +401,7 @@ def cancel_booking(booking_id):
             if b['status'] not in EDITABLE: raise ValueError('Cancellation is unavailable after collection starts.')
             db.execute("UPDATE bookings SET status='cancelled',cancel_reason=%s,worker_id=NULL,vehicle_id=NULL,updated_at=now() WHERE id=%s",(reason,booking_id)); event(db,booking_id,b['status'],'cancelled','Customer cancelled'); notify(db,b['customer_id'],booking_id,f'Booking #{booking_id} cancelled.')
             if b['worker_id']: notify(db,b['worker_id'],None,f'Pickup #{booking_id} was cancelled.')
+            alert_admins(db,f'Pickup #{booking_id} cancelled by customer.',booking_id)
     except ValueError as e: return fail(e,'booking_detail',booking_id=booking_id)
     return redirect(url_for('booking_detail',booking_id=booking_id))
 @app.post('/bookings/<int:booking_id>/feedback')
@@ -441,7 +437,8 @@ def support():
             if len(subject)<3 or len(message)<10: raise ValueError('Enter a subject and a message of at least 10 characters.')
             with get_db() as db:
                 if bid: booking_for(db,bid)
-                db.execute('INSERT INTO support_tickets(customer_id,booking_id,subject,message) VALUES(%s,%s,%s,%s)',(g.user['id'],bid,subject,message))
+                ticket=db.execute('INSERT INTO support_tickets(customer_id,booking_id,subject,message) VALUES(%s,%s,%s,%s) RETURNING id',(g.user['id'],bid,subject,message)).fetchone()
+                alert_admins(db,f'New support ticket #{ticket["id"]} requires attention.',None,('owner','support'))
             flash('Support ticket submitted.','success')
         except ValueError as e: return fail(e,'support')
         return redirect(url_for('support'))
@@ -452,7 +449,7 @@ def support():
 @login_required
 def notifications():
     with get_db() as db:
-        rows=db.execute('SELECT * FROM notifications WHERE user_id=%s ORDER BY id DESC',(g.user['id'],)).fetchall()
+        rows=db.execute('SELECT * FROM notifications WHERE user_id=%s ORDER BY id DESC LIMIT 200',(g.user['id'],)).fetchall()
         if g.user['role']=='worker':
             assigned={r['id'] for r in db.execute('SELECT id FROM bookings WHERE worker_id=%s',(g.user['id'],)).fetchall()}
             for row in rows:
@@ -541,6 +538,8 @@ from worker_operations import register_worker_operations
 register_worker_operations(app, globals())
 from finance_operations import register_finance
 register_finance(app, globals())
+from communication_operations import register_communications
+register_communications(app, globals())
 
 if os.getenv('DATABASE_URL'):
     if not os.getenv('SECRET_KEY') or len(os.getenv('SECRET_KEY',''))<32: raise RuntimeError('Set a persistent SECRET_KEY of at least 32 characters.')

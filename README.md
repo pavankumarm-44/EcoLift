@@ -1,3 +1,7 @@
+# EcoLift v0.6.0 — Notifications and communication
+
+**Current release: v0.6.0.** Based on GitHub commit `d848c9194275113628d154154aef012c78893ee1` (v0.5.0), with core files verified against the preceding full ZIP. Existing CSS, logo, landing page, booking screens and PWA manifest retained. See [COMMUNICATION_SETUP.md](COMMUNICATION_SETUP.md) for current configuration, deployment, acceptance checks and rollback. [PAYMENT_SETUP.md](PAYMENT_SETUP.md) remains applicable. The historical release documentation below is retained for existing features; older version and communication limitations are superseded.
+
 # EcoLift v0.5.0 — Payments and financial management
 
 **Current release:** v0.5.0. See [PAYMENT_SETUP.md](PAYMENT_SETUP.md) for gateway configuration, deployment and acceptance tests. The v0.4 documentation below is retained for historical features; older version-specific deployment instructions and payment limitations are superseded by this release. Existing UI, logo and PWA are retained. Cash workflows are available without gateway credentials. Online payment is optional, after collection, and disabled until configured. Do not enable live mode before testing with a separate database and test credentials.

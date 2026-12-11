@@ -1,3 +1,7 @@
+# v0.6.0 — Communication release
+
+N01 email verification; N02 password reset; N03 booking email updates; N04 SMS; N05 WhatsApp; N06 administrator alerts; N07 worker alerts; N08 notification centre. External sends require provider credentials and acceptance tests. No UI redesign. New migration `006_communications.sql`, three communication Python modules, three new templates, one new test module and setup documentation. Modified app.py, auth/profile/notifications/admin templates, service worker cache version, tests and environment example. 46 unit/template tests passed; no live Flask/PostgreSQL/provider acceptance tests were run. See COMMUNICATION_SETUP.md for limitations and rollback. No GitHub push performed.
+
 # EcoLift v0.5.0 — Phase 5 finance
 
 Baseline GitHub commit: 02d3d901bb923be3d1f7da5cde5441500e54f4f8 (v0.4.0); key and changed source hashes matched the previous full release ZIP.
