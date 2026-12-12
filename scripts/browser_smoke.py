@@ -11,22 +11,27 @@ sys.path[:0]=[str(ROOT),str(ROOT/'tests')]
 from test_templates import fixture_env,fixtures
 from sustainability_rules import impact_summary
 from booking_rules import SLOTS
-PAGES={'/':'index','/login':'auth','/dashboard':'customer_dashboard','/book':'book','/impact':'impact','/sustainability':'sustainability','/privacy_requests':'privacy_requests','/privacy':'legal','/terms':'legal','/reliability':'reliability'}
+PAGES={'/':'index','/login':'auth','/dashboard':'customer_dashboard','/book':'book','/impact':'impact','/sustainability':'sustainability','/privacy_requests':'privacy_requests','/privacy':'legal','/terms':'legal','/reliability':'reliability','/orders':'customer_orders','/admin':'admin','/worker':'worker','/finance':'finance','/ops':'admin_operations','/support_admin':'support_admin'}
 
 def fixture_html(path):
-    f=fixtures();f.update(version='0.8.0',mode='login',summary=impact_summary(10,[]),rows=[],partners=[],materials=[],factors=[],jobs=[],start=date(2026,12,1),end=date(2026,12,12),destinations=['recycled','landfill'],diverted=['recycled'],requests=[],errors=[],migrations=[],page='terms' if path=='/terms' else 'privacy')
+    f=fixtures();f.update(version='1.0.0',mode='login',summary=impact_summary(10,[]),rows=[],partners=[],materials=[],factors=[],jobs=[],start=date(2026,12,1),end=date(2026,12,12),destinations=['recycled','landfill'],diverted=['recycled'],requests=[],errors=[],migrations=[],page='terms' if path=='/terms' else 'privacy')
+    f.update(today=date(2027,1,20),shift=None,history=[],attendance_days=0,metrics=dict(completed=0,failed=0,weight=0,declined=0,today_pickups=1,pending=1,underway=0,completed_value=0),totals={k:0 for k in ('online','cash','test','refund','test_refund','unremitted','due','reported','store')},tab='overview',tabs={k:k.title() for k in ['overview','bookings','fleet','workers','areas','slots','pricing','cancellations','refunds','roles','audit','reports','customers']},fleet_counts=[],worker_count=0,refund_count=0)
     if path in ('/','/login','/terms','/privacy'): f['current_user']=None
-    elif path in ('/sustainability','/reliability'): f['current_user'].update(role='admin',admin_role='owner')
+    elif path in ('/sustainability','/reliability','/admin','/finance','/ops','/support_admin'):
+        from admin_rules import PERMISSIONS
+        f['current_user'].update(role='admin',admin_role='owner');f['rights']=PERMISSIONS['owner']
+    elif path=='/worker':
+        f['current_user'].update(role='worker');f['bookings']=[]
     env=fixture_env();env.globals['url_for']=lambda name,**kw: '/static/'+kw['filename'] if name=='static' else {'index':'/','customer_impact':'/impact','privacy_policy':'/privacy'}.get(name,'/'+name)
     html=env.get_template(PAGES[path]+'.html').render(**f)
     # Inline local assets for isolated layout tests in restricted environments.
     import re,base64
-    css=(ROOT/'static/css/main.css').read_text()+(ROOT/'static/css/accessibility.css').read_text()
+    css=(ROOT/'static/css/main.css').read_text()+(ROOT/'static/css/accessibility.css').read_text()+(ROOT/'static/css/refinement.css').read_text()
     logo=base64.b64encode((ROOT/'static/icons/brand-logo.webp').read_bytes()).decode()
     css=css.replace('../icons/brand-logo.webp','data:image/webp;base64,'+logo)
     html=re.sub(r'<link[^>]*>', '',html)
     html=re.sub(r'<script[^>]*src="[^"]+"[^>]*></script>','',html)
-    js=(ROOT/'static/js/main.js').read_text()
+    js=(ROOT/'static/js/main.js').read_text()+'\n'+(ROOT/'static/js/portal.js').read_text()
     return html.replace('</head>','<style>'+css+'</style><script>'+js+'</script></head>')
 
 with sync_playwright() as p:

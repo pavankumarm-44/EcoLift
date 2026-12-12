@@ -1,3 +1,9 @@
+# v1.0 security update
+
+Migration `009_final_refinement` adds material snapshots, scoped portal revisions, milestone notices, admin notification scope and hashed cash handover challenges. Department read guards now restrict admin sections, export and booking details; viewer has no assigned department. Cash OTPs expire in five minutes; retention cleanup removes expired challenges after one day. Nine migrations and eight opt-in PostgreSQL tests in v1.0. See V1_ACCEPTANCE.md; old broad-read and eight-migration statements below are historical. No production security audit or live backup/restore performed.
+
+---
+
 # EcoLift v0.8 — security, sustainability and production acceptance
 
 ## Baseline and deployment

@@ -108,6 +108,7 @@ def register_worker_operations(app,core):
                 elif action=='in_progress':
                     if b['pickup_date']!=today(): raise ValueError('Start the pickup on its scheduled date. Contact dispatch for overdue jobs.')
                     if not in_shift(db,uid,today()): raise ValueError('Check in for today before starting a collection.')
+                    if db.execute("SELECT 1 FROM bookings WHERE worker_id=%s AND status='in_progress' AND id<>%s",(uid,booking_id)).fetchone(): raise ValueError('Complete or report your active collection before starting another.')
                     db.execute("UPDATE bookings SET status='in_progress',collection_started_at=now(),updated_at=now() WHERE id=%s",(booking_id,)); event(db,booking_id,b['status'],next_status,'Worker started collection'); notify(db,b['customer_id'],booking_id,f'Pickup #{booking_id} is in progress.')
                 else:
                     outcome='declined' if action=='decline' else action

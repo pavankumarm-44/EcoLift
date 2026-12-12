@@ -6,6 +6,7 @@ from flask import request, g, abort, flash, redirect, url_for, render_template, 
 from werkzeug.security import generate_password_hash
 import psycopg
 from admin_rules import PERMISSIONS, permits, amount, refund_transition, csv_bytes
+from release_rules import department_tabs
 
 def register_operations(app, core):
     dbconn=core['get_db']; admin=core['roles_required']('admin'); check=core['admin_permission']; audit=core['audit']; lock=core['lock_operations']; text=core['text']; today=core['today']; slots=core['SLOTS']; pins=core['PINS']; capacity=core['CAPACITY']; pricing=core['pricing_config']
@@ -33,16 +34,19 @@ def register_operations(app, core):
     @app.get('/admin/operations')
     @admin
     def operations():
-        tab=request.args.get('tab','overview')
+        allowed=department_tabs(g.user['admin_role'])
+        if not allowed: abort(403)
+        tab=request.args.get('tab',allowed[0])
         if tab not in tabs: abort(404)
-        context=dict(tab=tab,tabs=tabs,rights=PERMISSIONS.get(g.user['admin_role'],set()),admin_roles=PERMISSIONS.keys(),slots=slots,today=today(),statuses=statuses)
+        if tab not in allowed: abort(403)
+        context=dict(tab=tab,tabs={k:tabs[k] for k in allowed},rights=PERMISSIONS.get(g.user['admin_role'],set()),admin_roles=PERMISSIONS.keys(),slots=slots,today=today(),statuses=statuses)
         try:
             with dbconn() as db:
                 if tab=='overview':
                     context['metrics']=db.execute("""SELECT count(*) FILTER(WHERE pickup_date=%s) AS today_pickups,count(*) FILTER(WHERE status='requested') AS pending,count(*) FILTER(WHERE status='in_progress') AS underway,count(*) FILTER(WHERE status='completed') AS completed,coalesce(sum(price_inr) FILTER(WHERE status='completed'),0) AS completed_value FROM bookings""",(today(),)).fetchone()
                     context['fleet_counts']=db.execute('SELECT status,count(*) AS n FROM fleet_vehicles GROUP BY status ORDER BY status').fetchall()
                     context['worker_count']=db.execute("SELECT count(*) AS n FROM users WHERE role='worker' AND is_active").fetchone()['n']
-                    context['refund_count']=db.execute("SELECT count(*) AS n FROM refund_requests WHERE status IN ('requested','approved')").fetchone()['n']
+                    context['refund_count']=db.execute("SELECT count(*) AS n FROM refund_requests WHERE status IN ('requested','approved')").fetchone()['n'] if g.user['admin_role']=='owner' else 0
                 elif tab in ('bookings','reports','cancellations'):
                     f=filters();context.update(start=f[0],end=f[1],selected_status=f[2],q=f[3]);
                     if tab=='cancellations':
@@ -80,7 +84,7 @@ def register_operations(app, core):
                     if status not in {'available','maintenance','inactive'}: raise ValueError('Invalid vehicle status.')
                     if action=='create': target=db.execute('INSERT INTO fleet_vehicles(registration,label,capacity_kg,status) VALUES(%s,%s,%s,%s) RETURNING id',(reg,label,kg,status)).fetchone()['id']
                     elif action=='edit':
-                        target=checked_id();busy=db.execute("SELECT 1 FROM bookings WHERE vehicle_id=%s AND status IN ('assigned','in_progress') AND (weight_kg>%s OR %s<>'available')",(target,kg,status)).fetchone()
+                        target=checked_id();busy=db.execute("SELECT 1 FROM bookings WHERE vehicle_id=%s AND status IN ('assigned','in_progress') GROUP BY pickup_date,slot HAVING SUM(weight_kg)>%s OR %s<>'available'",(target,kg,status)).fetchone()
                         if busy: raise ValueError('Reassign active jobs before reducing capacity or changing availability.')
                         if not db.execute('UPDATE fleet_vehicles SET registration=%s,label=%s,capacity_kg=%s,status=%s WHERE id=%s RETURNING id',(reg,label,kg,status,target)).fetchone(): abort(404)
                     else: abort(400)
@@ -146,6 +150,7 @@ def register_operations(app, core):
     @app.get('/admin/reports/bookings.csv')
     @admin
     def operations_export():
+        check('dispatch')
         try: f=filters()
         except ValueError as e: abort(400,description=str(e))
         with dbconn() as db: rows=booking_rows(db,f,10001)

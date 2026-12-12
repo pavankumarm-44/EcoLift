@@ -1,11 +1,12 @@
 """Logistics routes. GPS sharing is explicit, limited to active work and short lived."""
+from release_rules import multi_dispatch_choice
 from datetime import date,datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from hashlib import sha256
 from secrets import token_urlsafe,compare_digest
 from flask import abort,flash,g,jsonify,redirect,render_template,request,url_for
 from booking_rules import SLOTS,slot_open
-from logistics_rules import coordinate,gps_sample,fresh,eta_range,ordered_route,map_url,directions_url,dispatch_choice,GPS_SHARE_MINUTES,map_overview,GPS_FRESH_SECONDS
+from logistics_rules import coordinate,gps_sample,fresh,eta_range,ordered_route,map_url,directions_url,GPS_SHARE_MINUTES,map_overview,GPS_FRESH_SECONDS
 
 
 def register_logistics(app,core):
@@ -124,19 +125,18 @@ def register_logistics(app,core):
                 jobs=jobs_for_zone(db,day,zid)
                 workers=db.execute("""SELECT u.id FROM users u WHERE u.role='worker' AND u.is_active AND u.logistics_zone_id=%s AND NOT EXISTS (SELECT 1 FROM worker_availability a WHERE a.worker_id=u.id AND a.work_date=%s AND NOT a.is_available) ORDER BY u.id""",(zid,day)).fetchall()
                 vehicles=db.execute("SELECT id,capacity_kg FROM fleet_vehicles WHERE status='available' AND logistics_zone_id=%s ORDER BY id",(zid,)).fetchall()
-                occupied=db.execute("SELECT worker_id,vehicle_id,slot FROM bookings WHERE pickup_date=%s AND status IN ('assigned','in_progress','completed')",(day,)).fetchall()
-                ow={(r['worker_id'],r['slot']) for r in occupied if r['worker_id']};ov={(r['vehicle_id'],r['slot']) for r in occupied if r['vehicle_id']}
+                occupied=db.execute("SELECT id,worker_id,vehicle_id,slot,weight_kg FROM bookings WHERE pickup_date=%s AND status IN ('assigned','in_progress','completed')",(day,)).fetchall()
                 for b in jobs:
                     if b['status']!='confirmed': continue
                     if not slot_open(day,b['slot']) or not serviceable(db,b['pincode']): skipped+=1;continue
-                    pair=dispatch_choice(b,workers,vehicles,ow,ov)
+                    pair=multi_dispatch_choice(b,workers,vehicles,occupied)
                     if not pair: skipped+=1;continue
                     wid,vid=pair
                     db.execute("UPDATE bookings SET worker_id=%s,vehicle_id=%s,status='assigned',updated_at=now() WHERE id=%s AND status='confirmed'",(wid,vid,b['id']))
                     event(db,b['id'],'confirmed','assigned','Zone automatic dispatch'); audit(db,'logistics.auto_dispatch',b['id'])
                     notify(db,b['customer_id'],b['id'],f'Pickup #{b["id"]} assigned to the collection team.')
                     notify(db,wid,b['id'],f'Pickup #{b["id"]} assigned for {day}, {b["slot"]}. Review your worker dashboard.')
-                    ow.add((wid,b['slot']));ov.add((vid,b['slot']));assigned+=1
+                    occupied.append(dict(id=b['id'],worker_id=wid,vehicle_id=vid,slot=b['slot'],weight_kg=b['weight_kg']));assigned+=1
             flash(f'Automatic dispatch: {assigned} assigned, {skipped} left for manual review.','success')
         except (ValueError,OverflowError) as e: return fail(e,'logistics_dashboard')
         return redirect(url_for('logistics_dashboard',day=day,zone=zid))

@@ -1,3 +1,9 @@
+# v1.0 notification policy
+
+Customer service notifications are now limited to created, in transit and completed milestones, once per booking; account verification/reset messages remain. Admin and worker notices remain. Existing old non-milestone customer notifications are retained but hidden from feed; pending older customer service messages are cancelled by migration 009. Provider configuration below still applies. See V1_ACCEPTANCE.md.
+
+---
+
 # EcoLift v0.6 — communication setup and acceptance checks
 
 ## Deployment

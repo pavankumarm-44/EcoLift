@@ -34,6 +34,7 @@ def authenticate(db,email,password,secret,ip):
 def retention_cleanup(db):
     # Financial, booking, collection proof and audit records are NOT automatically deleted.
     statements=["DELETE FROM worker_live_locations WHERE expires_at<=now()",
+        "DELETE FROM cash_handover_challenges WHERE expires_at<now()-interval '1 day'",
         "DELETE FROM login_limits WHERE window_start<now()-interval '1 day'",
         "DELETE FROM communication_limits WHERE window_start<now()-interval '7 days'",
         "UPDATE email_outbox e SET body='[expired or invalidated account link]',status=CASE WHEN status='sent' THEN 'sent' ELSE 'cancelled' END,token_hash=NULL FROM account_tokens t WHERE e.token_hash=t.token_hash AND (t.used_at IS NOT NULL OR t.expires_at<=now())",

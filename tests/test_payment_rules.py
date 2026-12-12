@@ -45,7 +45,7 @@ class PaymentRulesTests(unittest.TestCase):
         f['p']=p; page=e.get_template('payment.html').render(**f); self.assertIn('TEST MODE',page);self.assertIn('Download payment receipt',page);self.assertNotIn('Open secure payment page',page)
         f['current_user']['role']='admin';f['current_user']['admin_role']='owner';f['r']=dict(id=2,amount=Decimal('20'),status='approved',reason='test',gateway_state=None,payment_verified=False,gateway_refund_id=None)
         self.assertIn('Process refund',e.get_template('payment.html').render(**f))
-        f['p']=dict(state='cash_reported',channel='cash',mode='cash',paid_at=None,gateway_payment_id=None,collector_id=5,cash_remitted_at=None);self.assertIn('Verify cash received',e.get_template('payment.html').render(**f))
+        f['p']=dict(state='cash_reported',channel='cash',mode='cash',paid_at=None,gateway_payment_id=None,collector_id=5,cash_remitted_at=None,amount_paise=15000);self.assertIn('Verify cash handover',e.get_template('payment.html').render(**f))
     def test_reports_render(self):
         e=fixture_env(); f=fixtures(); f.update(start=date(2027,1,1),end=date(2027,1,31),mode=None,totals={k:0 for k in ('online','cash','test','refund','test_refund','unremitted','due')},rows=[])
-        self.assertIn('Net verified receipts',e.get_template('finance.html').render(**f)); self.assertIn('No completed pickups',e.get_template('worker_cash.html').render(**f))
+        self.assertIn('Total verified collections',e.get_template('finance.html').render(**f)); self.assertIn('No completed pickups',e.get_template('worker_cash.html').render(**f))

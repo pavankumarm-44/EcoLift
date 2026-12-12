@@ -1,3 +1,11 @@
+# EcoLift v1.0.0 — Final refinement release candidate
+
+Current release: **v1.0.0**. Read [V1_ACCEPTANCE.md](V1_ACCEPTANCE.md) first for all changes, exact dashboard paths, deployment, cash OTP, role isolation and staging acceptance. Based on verified core files from GitHub commit `701fd9a1312812d922aed92a5fba562df84493bf`. Existing Flask/Jinja/vanilla JS/Neon/Render stack and brand assets retained. New additive migration `009_final_refinement.sql`, no new mandatory dependencies or credentials. Health checks must report `1.0.0`.
+
+The remainder of this README is historical release documentation; v1.0 policies supersede older single-pickup, broad admin access, payment, notification and UI instructions. See also PAYMENT_SETUP.md, COMMUNICATION_SETUP.md, LOGISTICS_SETUP.md and SECURITY_SETUP.md for provider and maintenance setup.
+
+---
+
 # EcoLift v0.7.0 — Advanced logistics and automation
 
 **Current release: v0.7.0.** Based on verified GitHub commit `1fcb9cd5afaec7aa0e640387b33c5b171a86f3d2` (v0.6.0). Existing design, shared CSS, logo, and PWA preserved. New logistics features and setup: [LOGISTICS_SETUP.md](LOGISTICS_SETUP.md). [COMMUNICATION_SETUP.md](COMMUNICATION_SETUP.md) and [PAYMENT_SETUP.md](PAYMENT_SETUP.md) remain applicable. Historical instructions below are retained for reference; use the latest release instructions first. No new environment variables are required.

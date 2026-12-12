@@ -1,6 +1,6 @@
 """Post-collection payment, reconciliation, receipts, refunds and cash handover."""
 import io, os, json, secrets
-from datetime import date,timedelta
+from datetime import date,timedelta,datetime,timezone
 from urllib.parse import urlencode
 from flask import g,request,abort,render_template,redirect,url_for,flash,send_file,jsonify
 from reportlab.pdfgen import canvas
@@ -8,6 +8,7 @@ from reportlab.lib.pagesizes import A4
 from payment_rules import paise,rupees,signature_ok,provider_id,hosted_url,validate_link,captured_payment,validate_refund
 import payment_gateway as gateway
 from admin_rules import csv_bytes
+from release_rules import handover_code, handover_digest, handover_matches
 
 def register_finance(app,core):
     conn=core['get_db']; roles=core['roles_required']; booking_for=core['booking_for']; notify=core['notify']; audit=core['audit']; check=core['admin_permission']; today=core['today']
@@ -121,7 +122,7 @@ def register_finance(app,core):
             rows=db.execute("SELECT b.id,b.pickup_date,b.price_inr,p.state,p.channel,p.mode,p.cash_remitted_at FROM bookings b LEFT JOIN booking_payments p ON p.booking_id=b.id WHERE b.status='completed' AND b.worker_id=%s ORDER BY b.pickup_date DESC,b.id DESC LIMIT 200",(g.user['id'],)).fetchall()
         return render_template('worker_cash.html',rows=rows)
     @app.post('/payments/<int:bid>/cash')
-    @roles('worker','admin')
+    @roles('worker')
     def cash_report(bid):
         try:
             if g.user['role']=='admin': finance()
@@ -132,27 +133,48 @@ def register_finance(app,core):
                 if paise(request.form.get('amount'))!=paise(b['price_inr']): raise ValueError('Cash amount must equal the booking charge.')
                 collector=g.user['id'] if g.user['role']=='worker' else None
                 db.execute("INSERT INTO booking_payments(booking_id,amount_paise,channel,mode,state,reference,collector_id,reported_at,method) VALUES(%s,%s,'cash','cash','cash_reported',%s,%s,now(),'cash')",(bid,paise(b['price_inr']),'CASH-'+str(bid),collector))
-                log(db,bid,'cash.reported'); notify(db,b['customer_id'],bid,f'Cash reported for pickup #{bid}; finance verification pending.')
+                log(db,bid,'cash.reported')
+                core['alert_admins'](db,f'Cash reported for pickup #{bid}. Verify the physical handover in Finance.',None,roles=('owner','finance'))
             flash('Cash reported. Finance must verify receipt.','success')
         except ValueError as e: flash(str(e),'error')
         return redirect(url_for('payment_page',bid=bid))
+    @app.post('/payments/<int:bid>/handover-code')
+    @roles('worker')
+    def issue_handover_code(bid):
+        try:
+            with conn() as db:
+                booking_for(db,bid,True); p=payment(db,bid)
+                if not p or p['channel']!='cash' or p['collector_id']!=g.user['id'] or p['state'] not in ('cash_reported','paid') or p['cash_remitted_at']: raise ValueError('No outstanding cash handover for this booking.')
+                prior=db.execute('SELECT issued_at FROM cash_handover_challenges WHERE booking_id=%s FOR UPDATE',(bid,)).fetchone()
+                if prior and prior['issued_at']>datetime.now(timezone.utc)-timedelta(seconds=60): raise ValueError('Wait 60 seconds before requesting another code.')
+                code=handover_code(); nonce=secrets.token_hex(16); h=handover_digest(app.secret_key,bid,g.user['id'],p['amount_paise'],nonce,code)
+                db.execute("""INSERT INTO cash_handover_challenges(booking_id,worker_id,amount_paise,nonce,code_hash,expires_at) VALUES(%s,%s,%s,%s,%s,now()+interval '5 minutes') ON CONFLICT(booking_id) DO UPDATE SET worker_id=EXCLUDED.worker_id,amount_paise=EXCLUDED.amount_paise,nonce=EXCLUDED.nonce,code_hash=EXCLUDED.code_hash,issued_at=now(),expires_at=EXCLUDED.expires_at,attempts=0,used_at=NULL""",(bid,g.user['id'],p['amount_paise'],nonce,h))
+            return render_template('handover_code.html',bid=bid,code=code,amount=rupees(p['amount_paise']))
+        except ValueError as e: return core['fail'](e,'payment_page',bid=bid)
     @app.post('/admin/finance/<int:bid>/cash')
     @roles('admin')
     def cash_verify(bid):
-        finance()
+        finance(); error=None
         try:
             with conn() as db:
                 b=booking_for(db,bid,True); p=payment(db,bid)
-                if not p or p['channel']!='cash': raise ValueError('No cash report found.')
-                action=request.form.get('action'); ref=core['text']('reference',150)
-                if not ref or request.form.get('confirmed')!='on': raise ValueError('Confirm and enter a receipt or handover reference.')
-                if action=='verify' and p['state']=='cash_reported':
-                    db.execute("UPDATE booking_payments SET state='paid',paid_at=now(),verified_by=%s WHERE booking_id=%s",(g.user['id'],bid)); notify(db,b['customer_id'],bid,f'Cash payment verified for pickup #{bid}.')
-                elif action=='remit' and p['state']=='paid' and p['collector_id'] and not p['cash_remitted_at']:
-                    db.execute('UPDATE booking_payments SET cash_remitted_at=now(),cash_remitted_by=%s,cash_remittance_ref=%s WHERE booking_id=%s',(g.user['id'],ref,bid))
-                else: raise ValueError('Invalid cash accounting action.')
-                log(db,bid,'cash.'+action,ref); audit(db,'cash.'+action,bid)
-            flash('Cash record updated.','success')
+                if not p or p['channel']!='cash' or p['state'] not in ('cash_reported','paid') or p['cash_remitted_at']: raise ValueError('No outstanding cash report found.')
+                ref=core['text']('reference',150) or f'EL-HANDOVER-{bid}'
+                if request.form.get('confirmed')!='on': raise ValueError('Confirm the actual counted cash.')
+                if paise(request.form.get('amount'))!=p['amount_paise']: raise ValueError('Counted cash must equal the reported amount. Reconcile any discrepancy before verification.')
+                if p['collector_id']:
+                    ch=db.execute('SELECT * FROM cash_handover_challenges WHERE booking_id=%s FOR UPDATE',(bid,)).fetchone()
+                    if not ch or ch['used_at'] or ch['expires_at']<=datetime.now(timezone.utc) or ch['attempts']>=5 or ch['worker_id']!=p['collector_id'] or ch['amount_paise']!=p['amount_paise']:
+                        raise ValueError('Ask the worker for a new handover code.')
+                    if not handover_matches(app.secret_key,bid,p['collector_id'],p['amount_paise'],ch['nonce'],request.form.get('otp',''),ch['code_hash']):
+                        db.execute('UPDATE cash_handover_challenges SET attempts=attempts+1 WHERE booking_id=%s',(bid,)); error='Invalid handover code. After five incorrect attempts, a new code is required.'
+                    else: db.execute('UPDATE cash_handover_challenges SET used_at=now() WHERE booking_id=%s',(bid,))
+                elif p['state']=='paid': raise ValueError('Direct legacy store cash was already verified.')
+                if not error:
+                    db.execute("UPDATE booking_payments SET state='paid',paid_at=COALESCE(paid_at,now()),verified_by=COALESCE(verified_by,%s),cash_remitted_at=now(),cash_remitted_by=%s,cash_remittance_ref=%s WHERE booking_id=%s",(g.user['id'],g.user['id'],ref,bid))
+                    log(db,bid,'cash.handover_verified',ref); audit(db,'cash.handover_verified',bid)
+                    if p['collector_id']: notify(db,p['collector_id'],bid,f'Cash handover for pickup #{bid} verified by finance.')
+            flash(error or 'Cash counted, handover verified and receipt available.','error' if error else 'success')
         except ValueError as e: flash(str(e),'error')
         return redirect(url_for('payment_page',bid=bid))
     @app.post('/admin/finance/refunds/<int:rid>')
@@ -197,8 +219,11 @@ def register_finance(app,core):
         if end<start or (end-start).days>366: raise ValueError('Choose a date range of up to 366 days.')
         rows=db.execute("SELECT b.id,b.pickup_date,b.price_inr,u.name AS customer_name,p.*,w.name AS collector_name,r.amount AS refund_amount,r.status AS refund_status,r.payment_verified FROM bookings b JOIN users u ON u.id=b.customer_id LEFT JOIN booking_payments p ON p.booking_id=b.id LEFT JOIN users w ON w.id=p.collector_id LEFT JOIN refund_requests r ON r.booking_id=b.id WHERE b.status='completed' AND b.pickup_date BETWEEN %s AND %s ORDER BY b.pickup_date DESC,b.id DESC",(start,end)).fetchall()
         # Cohort by pickup date, not bank settlement date. Separate test funds.
-        totals={k:0 for k in ('online','cash','test','refund','test_refund','unremitted','due')}
+        totals={k:0 for k in ('online','cash','test','refund','test_refund','unremitted','due','reported','store')}
         for r in rows:
+            if r['channel']=='cash' and r['collector_id'] and r['state'] in ('cash_reported','paid'): totals['reported']+=r['amount_paise']
+            if r['channel']=='cash' and r['state']=='paid' and (r['cash_remitted_at'] or not r['collector_id']): totals['store']+=r['amount_paise']
+            if r['state']=='cash_reported' and r['collector_id']: totals['unremitted']+=r['amount_paise']
             if r['state']!='paid': totals['due']+=int(r['price_inr']*100); continue
             n=r['amount_paise']; k='test' if r['mode']=='test' else r['channel']; totals[k]+=n
             if r['refund_status']=='recorded' and r['payment_verified']: totals['test_refund' if k=='test' else 'refund']+=paise(r['refund_amount'])

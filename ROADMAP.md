@@ -1,3 +1,9 @@
+# EcoLift final refinement
+
+v1.0.0 release candidate prepared after all eight planned source releases and user feedback. All prior feature IDs retained in the source; refinement and staging acceptance described in V1_ACCEPTANCE.md. Production readiness remains dependent on live testing, provider setup, legal review and backup/recovery drills.
+
+---
+
 # Revised eight-version roadmap
 
 Nine original phases must fit eight versions, including the existing v0.1. The customer and advanced booking phases overlap and are combined in v0.2; the security phase is continuous across all releases and receives its final dedicated hardening alongside sustainability in v0.8. No feature IDs removed. All future releases require verification of the latest GitHub commit before development, a full ZIP, migration notes and tests. The user pushes and deploys the ZIP.

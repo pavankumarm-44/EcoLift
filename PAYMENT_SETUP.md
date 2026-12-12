@@ -1,3 +1,9 @@
+# v1.0 cash workflow update
+
+**Supersedes v0.5 cash verification/handover steps below.** Worker opens Cash collection & handovers → Payment details, reports full cash and generates handover OTP when physically transferring the counted money. Finance opens Finance & payments → Verify handover, enters actual amount and six-digit code, confirms counted cash; optional reference defaults to a generated reference. Verification and store handover are atomic. Code valid five minutes, five wrong attempts, 60-second reissue delay, once only. Legacy direct cash (no worker) can be reconciled without a worker code, but still requires counted amount and confirmation. No real payment tests without staging. Online gateway setup and refund/reconciliation guidance below still apply. See V1_ACCEPTANCE.md.
+
+---
+
 # EcoLift v0.5 — Payment setup and acceptance
 
 ## Deployment

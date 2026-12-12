@@ -1,3 +1,9 @@
+# v1.0 migration note
+
+Migration `009_final_refinement.sql` adds material price snapshots, cash handover challenges, scoped portal revisions and minimal customer notification controls. Existing records and migration files 001–008 are retained. Startup applies missing migrations automatically. Backup and staging-test before deployment; do not manually edit migration markers or restore over live data.
+
+---
+
 # Database migrations
 
 The startup runner applies SQL files in order and records filename stems in `schema_migrations`. PostgreSQL transactional DDL and a transaction advisory lock serialize startup migrations. Existing `v0.1.0-customer-foundation` marker is preserved. `001_baseline.sql` creates missing baseline tables/columns/indexes and seeds only missing category codes. `002_customer_booking.sql` adds v0.2 columns and tables. No booking/user/address/event rows are deleted; historical category labels and pricing remain in bookings. Paper/plastic/cardboard catalogue entries become inactive and dry_mixed is renamed Dry Waste. Existing configured rates are preserved. Uploaded photos are normalized and stored as PostgreSQL BYTEA, so they survive ephemeral web server filesystems; monitor storage quotas and establish retention policy before production.

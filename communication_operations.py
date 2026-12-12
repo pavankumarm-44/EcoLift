@@ -30,11 +30,11 @@ def queue_account_link(db,user,purpose):
     g.email_queued=True
     return True
 
-def queue_notice(db,uid,bid,message):
-    user=db.execute('''SELECT u.email,u.phone,u.role,COALESCE(p.email_enabled,true) AS email_enabled,
+def queue_notice(db,uid,bid,message,milestone=False):
+    user=db.execute('''SELECT u.email,u.phone,u.role,u.admin_role,COALESCE(p.email_enabled,true) AS email_enabled,
       p.sms_enabled,p.whatsapp_enabled,p.consent_phone FROM users u LEFT JOIN notification_preferences p ON p.user_id=u.id WHERE u.id=%s AND u.is_active''',(uid,)).fetchone()
-    if not user: return
-    db.execute('INSERT INTO notifications(user_id,booking_id,message) VALUES(%s,%s,%s)',(uid,bid,message[:500]))
+    if not user or (user['role']=='customer' and not milestone): return
+    db.execute('INSERT INTO notifications(user_id,booking_id,message,admin_scope,milestone) VALUES(%s,%s,%s,%s,%s)',(uid,bid,message[:500],user['admin_role'] if user['role']=='admin' else None,milestone))
     if user['email_enabled']:
         db.execute('INSERT INTO email_outbox(recipient,subject,body,user_id) VALUES(%s,%s,%s,%s)',(user['email'],'EcoLift service update',message[:500]+'\nSign in to EcoLift to view your account.',uid)); g.email_queued=True
     phone=phone_e164(user['phone'])
@@ -161,7 +161,7 @@ def register_communications(app,core):
     @login_required
     def read_notification(notification_id):
         with get_db() as db:
-            if not db.execute('UPDATE notifications SET is_read=true WHERE id=%s AND user_id=%s RETURNING id',(notification_id,g.user['id'])).fetchone(): abort(404)
+            if not db.execute("UPDATE notifications SET is_read=true WHERE id=%s AND user_id=%s AND (%s<>'customer' OR milestone) AND (%s<>'admin' OR %s='owner' OR admin_scope=%s) RETURNING id",(notification_id,g.user['id'],g.user['role'],g.user['role'],g.user['admin_role'],g.user['admin_role'])).fetchone(): abort(404)
         return redirect(url_for('notifications'))
 
     @app.get('/admin/communications')
